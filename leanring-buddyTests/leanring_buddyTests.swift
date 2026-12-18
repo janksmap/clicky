@@ -5,10 +5,12 @@
 //  Created by thorfinn on 3/2/26.
 //
 
+import CoreGraphics
 import Foundation
 import Testing
 @testable import leanring_buddy
 
+@MainActor
 struct leanring_buddyTests {
 
     @Test func firstPermissionRequestUsesSystemPromptOnly() async throws {
@@ -76,9 +78,9 @@ struct leanring_buddyTests {
         #expect(ClaudeAPI.parseOutputLine("not json") == .ignored)
     }
 
-    @Test func drawingTagParserReadsCircleBoxAndArrowWithOptionalLabelAndScreen() async throws {
+    @Test func gestureParserReadsCircleBoxAndArrowWithOptionalLabelAndScreen() async throws {
         let responseText = "look here [CIRCLE:100,200,40:logo] and here [BOX:10,20,310,120:toolbar:screen2] then [ARROW:5,6,70,80]"
-        let parseResult = CompanionManager.parseDrawingTags(from: responseText)
+        let parseResult = CompanionManager.parseTimedGestures(from: responseText)
 
         let expectedDrawingTags = [
             CompanionManager.DrawingTag(
@@ -98,32 +100,65 @@ struct leanring_buddyTests {
             )
         ]
 
-        #expect(parseResult.drawingTags == expectedDrawingTags)
-        #expect(parseResult.spokenText == "look here  and here  then")
+        let expectedKinds = expectedDrawingTags.map { TimedGesture.Kind.drawing($0) }
+        #expect(parseResult.gestures.map { $0.kind } == expectedKinds)
+        #expect(parseResult.spokenText == "look here and here then")
     }
 
-    @Test func drawingTagParserDropsMalformedTagsFromSpokenTextAndDrawsNothing() async throws {
-        let responseText = "check this [CIRCLE:100,200] and [BOX:1,2,3,x] and [ARROW:1,2,3,4,5]"
-        let parseResult = CompanionManager.parseDrawingTags(from: responseText)
+    @Test func gestureParserDropsMalformedTagsFromSpokenTextAndDrawsNothing() async throws {
+        let responseText = "check this [CIRCLE:100,200] and [BOX:1,2,3,x] and [ARROW:1,2,3,4,5] and [POINT:oops]"
+        let parseResult = CompanionManager.parseTimedGestures(from: responseText)
 
-        #expect(parseResult.drawingTags.isEmpty)
-        #expect(parseResult.spokenText == "check this  and  and")
+        #expect(parseResult.gestures.isEmpty)
+        #expect(parseResult.spokenText == "check this and and and")
     }
 
-    @Test func drawingTagParserKeepsAtMostFiveShapes() async throws {
+    @Test func gestureParserKeepsAtMostFiveShapesAndFivePoints() async throws {
         let sixCircleTags = (1...6).map { "[CIRCLE:\($0),\($0),10]" }.joined()
-        let parseResult = CompanionManager.parseDrawingTags(from: "hello " + sixCircleTags)
+        let shapeParseResult = CompanionManager.parseTimedGestures(from: "hello " + sixCircleTags)
+        #expect(shapeParseResult.gestures.count == 5)
+        #expect(shapeParseResult.spokenText == "hello")
 
-        #expect(parseResult.drawingTags.count == 5)
-        #expect(parseResult.spokenText == "hello")
+        let sevenPointTags = (1...7).map { "[POINT:\($0),\($0):thing]" }.joined()
+        let pointParseResult = CompanionManager.parseTimedGestures(from: "hello " + sevenPointTags)
+        #expect(pointParseResult.gestures.count == 5)
+        #expect(pointParseResult.spokenText == "hello")
     }
 
-    @Test func pointTagStillParsesAfterDrawingTagsAreRemoved() async throws {
-        let responseText = "see the toolbar. [BOX:10,20,310,120:toolbar] [POINT:285,11:source control:screen2]"
-        let drawingParseResult = CompanionManager.parseDrawingTags(from: responseText)
-        let pointParseResult = CompanionManager.parsePointingCoordinates(from: drawingParseResult.spokenText)
+    @Test func gestureParserReadsPointCoordinateLabelAndScreen() async throws {
+        let parseResult = CompanionManager.parseTimedGestures(from: "see the toolbar. [POINT:285,11:source control:screen2]")
 
-        #expect(drawingParseResult.drawingTags.count == 1)
+        let expectedKind = TimedGesture.Kind.point(coordinate: CGPoint(x: 285, y: 11), label: "source control", screenNumber: 2)
+        #expect(parseResult.gestures == [TimedGesture(sentenceIndex: 0, kind: expectedKind)])
+        #expect(parseResult.spokenText == "see the toolbar.")
+    }
+
+    @Test func gestureParserGivesEachTagTheIndexOfTheSentenceItFollows() async throws {
+        let responseText = "open the menu. [POINT:10,20:menu] then pick save. [POINT:30,40:save] you are done. [BOX:1,2,3,4]"
+        let parseResult = CompanionManager.parseTimedGestures(from: responseText)
+
+        #expect(parseResult.gestures.map { $0.sentenceIndex } == [0, 1, 2])
+        #expect(parseResult.spokenText == "open the menu. then pick save. you are done.")
+        #expect(splitTextIntoSentences(parseResult.spokenText).count == 3)
+    }
+
+    @Test func gestureParserStripsPointNoneAndLeavesNoTagsInTheSpokenText() async throws {
+        let parseResult = CompanionManager.parseTimedGestures(from: "html is a markup language. [POINT:none]")
+
+        #expect(parseResult.gestures.isEmpty)
+        #expect(parseResult.spokenText == "html is a markup language.")
+    }
+
+    @Test func gestureParserPutsATagAtTheStartOnTheFirstSentence() async throws {
+        let parseResult = CompanionManager.parseTimedGestures(from: "[POINT:5,6:thing] this one first. and then this.")
+
+        #expect(parseResult.gestures.map { $0.sentenceIndex } == [0])
+        #expect(parseResult.spokenText == "this one first. and then this.")
+    }
+
+    @Test func pointTagStillParsesForTheOnboardingDemo() async throws {
+        let pointParseResult = CompanionManager.parsePointingCoordinates(from: "see the toolbar. [POINT:285,11:source control:screen2]")
+
         #expect(pointParseResult.spokenText == "see the toolbar.")
         #expect(pointParseResult.coordinate == CGPoint(x: 285, y: 11))
         #expect(pointParseResult.elementLabel == "source control")
@@ -302,6 +337,141 @@ struct leanring_buddyTests {
         let revealedJustBeforeTheEnd = revealedPrefix(ofSentence: sentence, playbackProgress: 0.9)
         #expect(revealedJustBeforeTheEnd == "a extraordinarily")
         #expect(revealedPrefix(ofSentence: sentence, playbackProgress: 0.99) == sentence)
+    }
+
+    // MARK: - Agent Mode
+
+    @Test func actTagIsReadAnywhereAndRemovedFromSpokenText() async throws {
+        let responseText = "sure, that takes a few clicks. want me to do that for you? [ACT:turn on dark mode] [POINT:10,20:settings]"
+        let parseResult = CompanionManager.parseAgentActTag(from: responseText)
+
+        #expect(parseResult.taskDescription == "turn on dark mode")
+        #expect(parseResult.spokenText == "sure, that takes a few clicks. want me to do that for you?  [POINT:10,20:settings]")
+    }
+
+    @Test func actTagParserLeavesTextWithoutATagUntouched() async throws {
+        let parseResult = CompanionManager.parseAgentActTag(from: "html is a markup language. [POINT:none]")
+
+        #expect(parseResult.taskDescription == nil)
+        #expect(parseResult.spokenText == "html is a markup language. [POINT:none]")
+    }
+
+    @Test func agentReplyParserReadsEachActionKind() async throws {
+        let clickTarget = AgentScreenTarget(screenshotPoint: CGPoint(x: 120, y: 340), label: "save button", screenNumber: 2)
+        let plainTarget = AgentScreenTarget(screenshotPoint: CGPoint(x: 5, y: 6), label: nil, screenNumber: nil)
+        let screenOnlyTarget = AgentScreenTarget(screenshotPoint: CGPoint(x: 7, y: 8), label: nil, screenNumber: 2)
+
+        let expectedActionsByReply: [(String, AgentStepAction)] = [
+            ("clicking save. [CLICK:120,340:save button:screen2]", .click(clickTarget)),
+            ("opening it. [DOUBLECLICK:5,6]", .doubleClick(plainTarget)),
+            ("clicking. [CLICK:7,8:screen2]", .click(screenOnlyTarget)),
+            ("typing the name. [TYPE:hello world]", .type("hello world")),
+            ("opening the address bar. [KEY:cmd+l]", .key("cmd+l")),
+            ("scrolling down. [SCROLL:300,400:down]", .scroll(AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: nil), scrollsUp: false)),
+            ("scrolling up. [SCROLL:300,400:up:screen2]", .scroll(AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: 2), scrollsUp: true)),
+            ("all set. [DONE:the file is saved]", .done("the file is saved")),
+            ("can't go on. [STUCK:the page needs a password]", .stuck("the page needs a password"))
+        ]
+
+        for (replyText, expectedAction) in expectedActionsByReply {
+            let parseResult = CompanionManager.parseAgentReply(from: replyText)
+            #expect(parseResult.action == expectedAction)
+            #expect(parseResult.confirmText == nil)
+        }
+
+        let clickReply = CompanionManager.parseAgentReply(from: "clicking save. [CLICK:120,340:save button:screen2]")
+        #expect(clickReply.spokenLine == "clicking save.")
+    }
+
+    @Test func agentReplyParserReadsConfirmTagBeforeTheAction() async throws {
+        let parseResult = CompanionManager.parseAgentReply(
+            from: "sending the email. [CONFIRM:send the email to sam] [CLICK:900,50:send]"
+        )
+
+        #expect(parseResult.spokenLine == "sending the email.")
+        #expect(parseResult.confirmText == "send the email to sam")
+        #expect(parseResult.action == .click(AgentScreenTarget(screenshotPoint: CGPoint(x: 900, y: 50), label: "send", screenNumber: nil)))
+    }
+
+    @Test func agentReplyParserKeepsClosingBracketsInsideTypedText() async throws {
+        let parseResult = CompanionManager.parseAgentReply(from: "typing the list. [TYPE:items[0] = [1, 2]]")
+
+        #expect(parseResult.action == .type("items[0] = [1, 2]"))
+        #expect(parseResult.spokenLine == "typing the list.")
+    }
+
+    @Test func agentReplyParserReturnsNoActionWhenTheTagIsMissingOrMalformed() async throws {
+        let missingTagResult = CompanionManager.parseAgentReply(from: "i think i should click the button")
+        #expect(missingTagResult.action == nil)
+        #expect(missingTagResult.spokenLine == "i think i should click the button")
+
+        let malformedTagResult = CompanionManager.parseAgentReply(from: "clicking. [CLICK:somewhere]")
+        #expect(malformedTagResult.action == nil)
+    }
+
+    @Test func agentOfferQuestionTrimsTrailingPunctuationAndLowercasesTheFirstLetter() async throws {
+        #expect(CompanionManager.makeAgentOfferQuestionText(taskDescription: "save this page as a pdf") == "want me to save this page as a pdf?")
+        #expect(CompanionManager.makeAgentOfferQuestionText(taskDescription: "  Save this page as a PDF.  ") == "want me to save this page as a PDF?")
+        #expect(CompanionManager.makeAgentOfferQuestionText(taskDescription: "Turn on dark mode?!") == "want me to turn on dark mode?")
+    }
+
+    @Test func answerClassifierReadsShortYesAndNoAnswers() async throws {
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("Yes.") == .allow)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("yeah, go ahead") == .allow)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("Go for it!") == .allow)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("No") == .decline)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("don't do it") == .decline)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("not now") == .decline)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("never mind") == .decline)
+    }
+
+    @Test func answerClassifierTreatsLongOrUnrelatedAnswersAsOther() async throws {
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("what time is it") == .other)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("yes but first tell me more") == .other)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("") == .other)
+        #expect(CompanionManager.classifyAnswerToAgentPermissionRequest("nothing") == .other)
+    }
+
+    @Test func riskyWordCheckMatchesWholeWordsOnly() async throws {
+        #expect(CompanionManager.containsRiskyWord("clicking Send"))
+        #expect(CompanionManager.containsRiskyWord("moving it to the trash."))
+        #expect(!CompanionManager.containsRiskyWord("opening the sender list"))
+        #expect(!CompanionManager.containsRiskyWord("clicking the save button"))
+    }
+
+    @Test func keyComboParserReadsModifiersAndKey() async throws {
+        let commandShiftT = ScreenActionPerformer.parseKeyCombo("cmd+shift+t")
+        #expect(commandShiftT?.keyCode == 17)
+        #expect(commandShiftT?.modifierFlags == [.maskCommand, .maskShift])
+
+        let plainReturn = ScreenActionPerformer.parseKeyCombo("Return")
+        #expect(plainReturn?.keyCode == 36)
+        #expect(plainReturn?.modifierFlags == [])
+
+        let optionDown = ScreenActionPerformer.parseKeyCombo("alt+down")
+        #expect(optionDown?.keyCode == 125)
+        #expect(optionDown?.modifierFlags == .maskAlternate)
+    }
+
+    @Test func keyComboParserRejectsUnknownKeysAndModifiers() async throws {
+        #expect(ScreenActionPerformer.parseKeyCombo("cmd+banana") == nil)
+        #expect(ScreenActionPerformer.parseKeyCombo("hyper+t") == nil)
+        #expect(ScreenActionPerformer.parseKeyCombo("") == nil)
+    }
+
+    @Test func appKitPointConvertsToQuartzPointByFlippingTheYAxis() async throws {
+        let quartzPoint = ScreenActionPerformer.quartzPoint(
+            fromAppKitPoint: CGPoint(x: 300, y: 900),
+            primaryDisplayHeight: 1000
+        )
+
+        #expect(quartzPoint == CGPoint(x: 300, y: 100))
+    }
+
+    @Test func typedTextIsSplitWithoutCuttingCharactersInHalf() async throws {
+        let chunks = ScreenActionPerformer.splitIntoChunks(text: "aaaa😀bbbb", maximumUTF16Units: 5)
+
+        #expect(chunks == ["aaaa", "😀bbb", "b"])
     }
 
 }
