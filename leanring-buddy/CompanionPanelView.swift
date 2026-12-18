@@ -20,6 +20,31 @@ struct CompanionPanelView: View {
                 .background(DS.Colors.borderSubtle)
                 .padding(.horizontal, 16)
 
+            if companionManager.isConversationHistoryListShown {
+                conversationHistoryListSection
+            } else {
+                normalPanelContent
+            }
+
+            Spacer()
+                .frame(height: 12)
+
+            Divider()
+                .background(DS.Colors.borderSubtle)
+                .padding(.horizontal, 16)
+
+            footerSection
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+        }
+        .frame(width: 320)
+        .background(panelBackground)
+    }
+
+    // MARK: - Normal Content
+
+    private var normalPanelContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
             permissionsCopySection
                 .padding(.top, 16)
                 .padding(.horizontal, 16)
@@ -61,23 +86,16 @@ struct CompanionPanelView: View {
                 Spacer()
                     .frame(height: 16)
 
+                conversationHistoryButton
+                    .padding(.horizontal, 16)
+
+                Spacer()
+                    .frame(height: 12)
+
                 dmFarzaButton
                     .padding(.horizontal, 16)
             }
-
-            Spacer()
-                .frame(height: 12)
-
-            Divider()
-                .background(DS.Colors.borderSubtle)
-                .padding(.horizontal, 16)
-
-            footerSection
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
         }
-        .frame(width: 320)
-        .background(panelBackground)
     }
 
     // MARK: - Header
@@ -634,6 +652,84 @@ struct CompanionPanelView: View {
         .pointerCursor()
     }
 
+    // MARK: - Conversation History
+
+    private var conversationHistoryButton: some View {
+        Button(action: {
+            companionManager.isConversationHistoryListShown = true
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12, weight: .medium))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Conversation history")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("\(companionManager.savedConversations.count) saved. Pick one to continue it.")
+                        .font(.system(size: 10))
+                        .foregroundColor(DS.Colors.textTertiary)
+                }
+            }
+            .foregroundColor(DS.Colors.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+    }
+
+    private var conversationHistoryListSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: {
+                companionManager.isConversationHistoryListShown = false
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Back")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundColor(DS.Colors.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .pointerCursor()
+
+            if companionManager.savedConversations.isEmpty {
+                Text("No conversations yet")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(companionManager.savedConversations) { savedConversation in
+                            SavedConversationRow(
+                                savedConversation: savedConversation,
+                                onSelect: {
+                                    companionManager.continueSavedConversation(savedConversation)
+                                    companionManager.isConversationHistoryListShown = false
+                                    NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
+                                }
+                            )
+                        }
+                    }
+                }
+                .frame(maxHeight: 300)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.horizontal, 16)
+    }
+
     // MARK: - Footer
 
     private var footerSection: some View {
@@ -714,4 +810,44 @@ struct CompanionPanelView: View {
         }
     }
 
+}
+
+/// One saved conversation in the history list: its first question and how long ago it started.
+private struct SavedConversationRow: View {
+    let savedConversation: SavedConversation
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let firstQuestion = savedConversation.exchanges.first?.userTranscript ?? ""
+        let relativeStartDescription = savedConversation.startDate.formatted(.relative(presentation: .named))
+
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(firstQuestion)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(DS.Colors.textPrimary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+
+                Text(relativeStartDescription)
+                    .font(.system(size: 10))
+                    .foregroundColor(DS.Colors.textTertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: DS.CornerRadius.medium, style: .continuous)
+                    .fill(isHovered ? DS.Colors.surface3 : Color.white.opacity(0.04))
+            )
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+        .onHover { isHovering in
+            isHovered = isHovering
+        }
+    }
 }

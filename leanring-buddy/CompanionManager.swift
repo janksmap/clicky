@@ -96,9 +96,23 @@ final class CompanionManager: ObservableObject {
         return kokoroTTSClient.isPlaying || systemVoiceTTSClient.isPlaying
     }
 
-    /// Conversation history so Claude remembers prior exchanges within a session.
-    /// Each entry is the user's transcript and Claude's response.
-    private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
+    /// Every exchange of the current conversation, so Claude remembers prior
+    /// exchanges and the whole conversation can be saved. Only the most recent
+    /// ones are sent to Claude (see `maximumExchangesSentToClaude`).
+    private var conversationHistory: [ConversationExchange] = []
+
+    private static let maximumExchangesSentToClaude = 10
+
+    private let conversationHistoryStore = ConversationHistoryStore()
+    /// Newest first. Updated whenever the current conversation is saved.
+    @Published private(set) var savedConversations: [SavedConversation] = []
+    /// Shows the list of saved conversations in the menu bar panel instead of its normal content.
+    @Published var isConversationHistoryListShown = false
+
+    /// The conversation that new exchanges are added to. Both are nil until the
+    /// first question of a new conversation has been answered.
+    private var currentConversationID: UUID?
+    private var currentConversationStartDate: Date?
 
     // MARK: - Transcript Card State
 
@@ -106,7 +120,7 @@ final class CompanionManager: ObservableObject {
     /// `conversationHistory` when the question is submitted. The current
     /// exchange is added to `conversationHistory` before it is spoken, so the
     /// card keeps the earlier ones separately.
-    @Published private(set) var transcriptEarlierExchanges: [(userTranscript: String, assistantResponse: String)] = []
+    @Published private(set) var transcriptEarlierExchanges: [ConversationExchange] = []
     @Published private(set) var transcriptCurrentQuestion: String?
     /// The part of the current answer that has been spoken so far, word by word.
     @Published private(set) var transcriptRevealedAnswer: String = ""
@@ -118,6 +132,8 @@ final class CompanionManager: ObservableObject {
 
     private static let earlierExchangesShownOnTranscriptCard = 3
     private static let transcriptCardFadeOutDelayInNanoseconds: UInt64 = 4_000_000_000
+    /// How long after the voice finishes before the conversation ends and the next question starts a new one.
+    private static let conversationEndDelayInNanoseconds: UInt64 = 120_000_000_000
     private static let captionRevealIntervalInNanoseconds: UInt64 = 50_000_000
 
     /// The currently running AI response task, if any. Cancelled when the user
@@ -139,6 +155,9 @@ final class CompanionManager: ObservableObject {
     /// Waits for the spoken reply to finish or be stopped, then fades the
     /// transcript card out after a short pause. Cancelled when a new interaction starts.
     private var transcriptCardFadeOutTask: Task<Void, Never>?
+    /// Waits 2 minutes, then ends the current conversation. Restarted when the
+    /// voice finishes or a new interaction starts, and cancelled when a question is sent.
+    private var conversationEndTask: Task<Void, Never>?
     /// Updates the revealed answer about every 50 ms while the reply is spoken,
     /// to match how much of the audio has played. Cancelled when the reply is
     /// stopped or a new question starts.
@@ -210,6 +229,7 @@ final class CompanionManager: ObservableObject {
     }
 
     func start() {
+        savedConversations = conversationHistoryStore.savedConversations
         refreshAllPermissions()
         print("🔑 Clicky start — accessibility: \(hasAccessibilityPermission), screen: \(hasScreenRecordingPermission), mic: \(hasMicrophonePermission), screenContent: \(hasScreenContentPermission), onboarded: \(hasCompletedOnboarding)")
         startPermissionPolling()
@@ -339,6 +359,7 @@ final class CompanionManager: ObservableObject {
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
         transcriptCardFadeOutTask?.cancel()
+        conversationEndTask?.cancel()
         transcriptCardManager.hideImmediately()
 
         currentResponseTask?.cancel()
@@ -529,6 +550,9 @@ final class CompanionManager: ObservableObject {
         clearDrawnShapes()
         resetTranscriptCardForNewQuestion()
 
+        // If no question is sent after this, the conversation still ends 2 minutes from now
+        scheduleConversationEnd()
+
         // Dismiss the onboarding prompt if it's showing
         if showOnboardingPrompt {
             withAnimation(.easeOut(duration: 0.3)) {
@@ -656,6 +680,10 @@ final class CompanionManager: ObservableObject {
     /// Claude's response may include a [POINT:x,y:label] tag which triggers
     /// the buddy to fly to that element on screen.
     private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
+        // A question is being asked in the current conversation, so it must not end now.
+        conversationEndTask?.cancel()
+        conversationEndTask = nil
+
         currentResponseTask?.cancel()
         kokoroTTSClient.stopPlayback()
         systemVoiceTTSClient.stopPlayback()
@@ -680,7 +708,8 @@ final class CompanionManager: ObservableObject {
                 }
 
                 // Pass conversation history so Claude remembers prior exchanges
-                let historyForAPI = conversationHistory.map { entry in
+                let exchangesSentToClaude = conversationHistory.suffix(Self.maximumExchangesSentToClaude)
+                let historyForAPI = exchangesSentToClaude.map { entry in
                     (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
                 }
 
@@ -732,15 +761,11 @@ final class CompanionManager: ObservableObject {
 
                 // Save this exchange to conversation history (with the point tag
                 // stripped so it doesn't confuse future context)
-                conversationHistory.append((
+                conversationHistory.append(ConversationExchange(
                     userTranscript: transcript,
                     assistantResponse: spokenText
                 ))
-
-                // Keep only the last 10 exchanges to avoid unbounded context growth
-                if conversationHistory.count > 10 {
-                    conversationHistory.removeFirst(conversationHistory.count - 10)
-                }
+                saveCurrentConversation()
 
                 print("🧠 Conversation history: \(conversationHistory.count) exchanges")
 
@@ -796,10 +821,60 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    // MARK: - Conversation History
+
+    /// Writes the current conversation to disk, so quitting mid-conversation loses nothing.
+    private func saveCurrentConversation() {
+        let conversationID = currentConversationID ?? UUID()
+        let conversationStartDate = currentConversationStartDate ?? Date()
+        currentConversationID = conversationID
+        currentConversationStartDate = conversationStartDate
+
+        let conversationToSave = SavedConversation(
+            id: conversationID,
+            startDate: conversationStartDate,
+            exchanges: conversationHistory
+        )
+        conversationHistoryStore.saveConversation(conversationToSave)
+        savedConversations = conversationHistoryStore.savedConversations
+    }
+
+    /// The conversation stays saved. The next question starts a fresh conversation.
+    private func endCurrentConversation() {
+        conversationHistory = []
+        transcriptEarlierExchanges = []
+        currentConversationID = nil
+        currentConversationStartDate = nil
+    }
+
+    /// Makes a saved conversation the current one, so the next question
+    /// continues it and its answers are saved back into the same entry.
+    func continueSavedConversation(_ savedConversation: SavedConversation) {
+        currentResponseTask?.cancel()
+        currentResponseTask = nil
+        stopSpeakingReply()
+        voiceState = .idle
+
+        conversationHistory = savedConversation.exchanges
+        currentConversationID = savedConversation.id
+        currentConversationStartDate = savedConversation.startDate
+
+        stopCaptionReveal()
+        transcriptCardManager.prepareForNewQuestion()
+        transcriptEarlierExchanges = Array(conversationHistory.suffix(Self.earlierExchangesShownOnTranscriptCard))
+        transcriptCurrentQuestion = nil
+        transcriptRevealedAnswer = ""
+        isWaitingForAnswerToStart = false
+        isSpeakingReply = false
+        isReplyPaused = false
+        transcriptCardManager.showCard()
+        scheduleTranscriptCardFadeOut()
+    }
+
     // MARK: - Transcript Card
 
     /// Hides the card right away so it is out of the way of a new question,
-    /// and forgets the previous answer's state.
+    /// and forgets the previous answer's state. Also cancels the pending card fade-out.
     private func resetTranscriptCardForNewQuestion() {
         stopCaptionReveal()
         transcriptCardFadeOutTask?.cancel()
@@ -899,7 +974,8 @@ final class CompanionManager: ObservableObject {
         showRevealedAnswer(nonEmptySentencesToShow.joined(separator: " "))
     }
 
-    /// Fades the card out 4 seconds after the voice finishes or is stopped.
+    /// Fades the card out 4 seconds after the voice finishes or is stopped,
+    /// and starts the 2-minute wait that ends the conversation when the voice finishes.
     /// A paused voice still counts as playing, so the card never fades while paused.
     private func scheduleTranscriptCardFadeOut() {
         transcriptCardFadeOutTask?.cancel()
@@ -913,9 +989,22 @@ final class CompanionManager: ObservableObject {
             isReplyPaused = false
             isWaitingForAnswerToStart = false
 
+            scheduleConversationEnd()
+
             try? await Task.sleep(nanoseconds: Self.transcriptCardFadeOutDelayInNanoseconds)
             guard !Task.isCancelled else { return }
             transcriptCardManager.fadeOut()
+        }
+    }
+
+    /// Ends the current conversation after 2 minutes, so the next question starts a new one.
+    /// Starting it again restarts the 2 minutes.
+    private func scheduleConversationEnd() {
+        conversationEndTask?.cancel()
+        conversationEndTask = Task {
+            try? await Task.sleep(nanoseconds: Self.conversationEndDelayInNanoseconds)
+            guard !Task.isCancelled else { return }
+            endCurrentConversation()
         }
     }
 

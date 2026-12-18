@@ -12,10 +12,12 @@
 //
 
 import AppKit
+import Combine
 import SwiftUI
 
 extension Notification.Name {
     static let clickyDismissPanel = Notification.Name("clickyDismissPanel")
+    static let clickyShowConversationHistory = Notification.Name("clickyShowConversationHistory")
 }
 
 /// Custom NSPanel subclass that can become the key window even with
@@ -30,6 +32,8 @@ final class MenuBarPanelManager: NSObject {
     private var panel: NSPanel?
     private var clickOutsideMonitor: Any?
     private var dismissPanelObserver: NSObjectProtocol?
+    private var showConversationHistoryObserver: NSObjectProtocol?
+    private var conversationHistoryListShownCancellable: AnyCancellable?
 
     private let companionManager: CompanionManager
     private let panelWidth: CGFloat = 320
@@ -47,6 +51,24 @@ final class MenuBarPanelManager: NSObject {
         ) { [weak self] _ in
             self?.hidePanel()
         }
+
+        showConversationHistoryObserver = NotificationCenter.default.addObserver(
+            forName: .clickyShowConversationHistory,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.showPanelWithConversationHistory()
+        }
+
+        // The panel's height is only fitted when it is shown, so fit it again
+        // when the list of saved conversations replaces or returns to the normal content.
+        conversationHistoryListShownCancellable = companionManager.$isConversationHistoryListShown
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, let panel = self.panel, panel.isVisible else { return }
+                self.positionPanelBelowStatusItem()
+            }
     }
 
     deinit {
@@ -54,6 +76,9 @@ final class MenuBarPanelManager: NSObject {
             NSEvent.removeMonitor(monitor)
         }
         if let observer = dismissPanelObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = showConversationHistoryObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -138,7 +163,13 @@ final class MenuBarPanelManager: NSObject {
         installClickOutsideMonitor()
     }
 
+    private func showPanelWithConversationHistory() {
+        companionManager.isConversationHistoryListShown = true
+        showPanel()
+    }
+
     private func hidePanel() {
+        companionManager.isConversationHistoryListShown = false
         panel?.orderOut(nil)
         removeClickOutsideMonitor()
     }

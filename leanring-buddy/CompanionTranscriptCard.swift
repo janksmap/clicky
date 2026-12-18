@@ -412,6 +412,14 @@ private struct CompanionTranscriptCardView: View {
         HStack(spacing: 6) {
             Spacer()
 
+            Button(action: {
+                NotificationCenter.default.post(name: .clickyShowConversationHistory, object: nil)
+            }) {
+                Image(systemName: "clock.arrow.circlepath")
+            }
+            .dsIconButtonStyle(size: 22)
+            .accessibilityLabel("Conversation history")
+
             if companionManager.isSpeakingReply {
                 Button(action: {
                     companionManager.setReplyPaused(!companionManager.isReplyPaused)
@@ -468,7 +476,7 @@ private struct CompanionTranscriptCardView: View {
 /// The same lines and padding as the card's scroll area, without the scroll
 /// view, so its height is the height the whole transcript needs.
 private struct CompanionTranscriptMeasuringView: View {
-    let earlierExchanges: [(userTranscript: String, assistantResponse: String)]
+    let earlierExchanges: [ConversationExchange]
     let currentQuestion: String?
     let revealedAnswer: String
     let isWaitingForAnswerToStart: Bool
@@ -488,7 +496,7 @@ private struct CompanionTranscriptMeasuringView: View {
 }
 
 private struct CompanionTranscriptLinesView: View {
-    let earlierExchanges: [(userTranscript: String, assistantResponse: String)]
+    let earlierExchanges: [ConversationExchange]
     let currentQuestion: String?
     let revealedAnswer: String
     let isWaitingForAnswerToStart: Bool
