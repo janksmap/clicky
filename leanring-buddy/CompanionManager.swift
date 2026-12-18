@@ -22,7 +22,7 @@ enum CompanionVoiceState {
 
 @MainActor
 final class CompanionManager: ObservableObject {
-    @Published private(set) var voiceState: CompanionVoiceState = .idle
+    @Published var voiceState: CompanionVoiceState = .idle
     @Published private(set) var lastTranscript: String?
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0
     @Published private(set) var hasAccessibilityPermission = false
@@ -42,7 +42,7 @@ final class CompanionManager: ObservableObject {
     @Published var detectedElementBubbleText: String?
     /// Circles, boxes and arrows Claude asked to draw, in global AppKit coords.
     /// Observed by BlueCursorView, which draws the ones on its own screen.
-    @Published private(set) var drawnShapes: [DrawnShape] = []
+    @Published var drawnShapes: [DrawnShape] = []
 
     // MARK: - Onboarding Video State (shared across all screen overlays)
 
@@ -74,12 +74,13 @@ final class CompanionManager: ObservableObject {
     )
     let overlayWindowManager = OverlayWindowManager()
     private lazy var transcriptCardManager = CompanionTranscriptCardManager(companionManager: self)
+    private lazy var agentPermissionPanelManager = AgentPermissionPanelManager(companionManager: self)
 
     /// Base URL for the Cloudflare Worker proxy. All API requests route
     /// through this so keys never ship in the app binary.
     private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
 
-    private lazy var claudeAPI: ClaudeAPI = {
+    lazy var claudeAPI: ClaudeAPI = {
         return ClaudeAPI(model: selectedModel)
     }()
 
@@ -92,13 +93,13 @@ final class CompanionManager: ObservableObject {
     }()
 
     /// Whether either text-to-speech client is currently playing audio.
-    private var isAnyTTSClientPlaying: Bool {
+    var isAnyTTSClientPlaying: Bool {
         return kokoroTTSClient.isPlaying || systemVoiceTTSClient.isPlaying
     }
 
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
-    private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
+    var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
 
     // MARK: - Transcript Card State
 
@@ -113,7 +114,7 @@ final class CompanionManager: ObservableObject {
     /// True from the moment a question is submitted until the first words of the answer start.
     @Published private(set) var isWaitingForAnswerToStart = false
     /// True while the reply is being spoken, including while it is paused.
-    @Published private(set) var isSpeakingReply = false
+    @Published var isSpeakingReply = false
     @Published private(set) var isReplyPaused = false
 
     private static let earlierExchangesShownOnTranscriptCard = 3
@@ -122,10 +123,11 @@ final class CompanionManager: ObservableObject {
 
     /// The currently running AI response task, if any. Cancelled when the user
     /// speaks again so a new response can begin immediately.
-    private var currentResponseTask: Task<Void, Never>?
+    var currentResponseTask: Task<Void, Never>?
 
     private var shortcutTransitionCancellable: AnyCancellable?
     private var typedQuestionHotKeyCancellable: AnyCancellable?
+    private var escapeKeyCancellable: AnyCancellable?
     private var voiceStateCancellable: AnyCancellable?
     private var audioPowerCancellable: AnyCancellable?
     private var accessibilityCheckTimer: Timer?
@@ -143,6 +145,30 @@ final class CompanionManager: ObservableObject {
     /// to match how much of the audio has played. Cancelled when the reply is
     /// stopped or a new question starts.
     private var captionRevealTask: Task<Void, Never>?
+
+    // MARK: - Agent Mode State
+
+    /// Whether Clicky offers to carry out tasks itself by clicking and typing. Persisted to UserDefaults.
+    @Published var clickyActionMode: ClickyActionMode = ClickyActionMode(
+        rawValue: UserDefaults.standard.string(forKey: "clickyActionMode") ?? ""
+    ) ?? .askFirst
+
+    /// The question the user has not answered yet: the first offer to do a
+    /// task, or a confirmation in the middle of a run.
+    @Published var pendingAgentPermissionRequest: AgentPermissionRequest?
+    @Published var isAgentRunActive = false
+    var userInputCancellable: AnyCancellable?
+
+    // MARK: - Timed Gestures
+
+    /// Pointer flights and shapes that wait for the voice to reach the sentence
+    /// that mentions them, in the order they were written.
+    var pendingTimedGestures: [ScreenGesture] = []
+
+    func setClickyActionMode(_ actionMode: ClickyActionMode) {
+        clickyActionMode = actionMode
+        UserDefaults.standard.set(actionMode.rawValue, forKey: "clickyActionMode")
+    }
 
     /// True when all three required permissions (accessibility, screen recording,
     /// microphone) are granted. Used by the panel to show a single "all good" state.
@@ -217,6 +243,7 @@ final class CompanionManager: ObservableObject {
         bindAudioPowerLevel()
         bindShortcutTransitions()
         bindTypedQuestionHotKey()
+        agentPermissionPanelManager.start()
         // Eagerly touch the Claude API so its TLS warmup handshake completes
         // well before the onboarding demo fires at ~40s into the video.
         _ = claudeAPI
@@ -506,7 +533,9 @@ final class CompanionManager: ObservableObject {
 
     /// Resets overlay, panel, response, and onboarding state so a new question,
     /// spoken or typed, starts from a clean slate.
-    private func prepareForNewUserInteraction() {
+    func prepareForNewUserInteraction() {
+        stopAgentRunIfActive()
+
         // Cancel any pending transient hide so the overlay stays visible
         transientHideTask?.cancel()
         transientHideTask = nil
@@ -550,8 +579,43 @@ final class CompanionManager: ObservableObject {
                 guard let self else { return }
                 // Don't open the typed question box while the onboarding video is playing
                 guard !self.showOnboardingVideo else { return }
+                self.stopSpeakingReply()
                 self.typedQuestionPanelManager.togglePanel()
             }
+
+        escapeKeyCancellable = globalTypedQuestionHotKey
+            .escapeKeyPressedPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.handleEscapeKeyPressed()
+            }
+    }
+
+    /// Called by the transcript card, which shows exactly while Esc is captured.
+    func setEscapeKeyCaptured(_ isCaptured: Bool) {
+        globalTypedQuestionHotKey.setEscapeKeyCaptured(isCaptured)
+    }
+
+    /// With a question waiting, Esc means "Don't allow". Otherwise the first Esc
+    /// stops the voice and any running task, and the next one closes the card.
+    /// The card is on screen whenever a question is pending, so the captured Esc
+    /// never reaches the question panel's own Esc shortcut; this check stands in for it.
+    private func handleEscapeKeyPressed() {
+        if pendingAgentPermissionRequest != nil {
+            answerPendingAgentPermissionRequestFromButton(allow: false)
+            return
+        }
+
+        if isAnyTTSClientPlaying || isAgentRunActive {
+            stopSpeakingReply()
+            return
+        }
+
+        transcriptCardFadeOutTask?.cancel()
+        transcriptCardFadeOutTask = nil
+        isSpeakingReply = false
+        isReplyPaused = false
+        transcriptCardManager.hideImmediately()
     }
 
     func submitTypedQuestion(_ typedQuestion: String) {
@@ -602,7 +666,7 @@ final class CompanionManager: ObservableObject {
 
     // MARK: - Companion Prompt
 
-    private static let companionVoiceResponseSystemPrompt = """
+    static let companionVoiceResponseSystemPrompt = """
     you're clicky, a friendly always-on companion that lives in the user's menu bar. the user just asked you something, either by voice (push-to-talk) or by typing, and you can see their screen(s). your reply will be spoken aloud via text-to-speech, so write the way you'd actually talk. this is an ongoing conversation — you remember everything they've said before.
 
     rules:
@@ -620,20 +684,20 @@ final class CompanionManager: ObservableObject {
     - if you receive multiple screen images, the one labeled "primary focus" is where the cursor is — prioritize that one but reference others if relevant.
 
     element pointing:
-    you have a small blue triangle cursor that can fly to and point at things on screen. use it whenever pointing would genuinely help the user — if they're asking how to do something, looking for a menu, trying to find a button, or need help navigating an app, point at the relevant element. err on the side of pointing rather than not pointing, because it makes your help way more useful and concrete.
+    you have a small blue triangle cursor that can fly to and point at things on screen. gesture at nearly everything you mention that is visible on screen: menus, buttons, files, windows, text, whatever you're talking about. it makes your help far more concrete, so err on the side of pointing.
 
-    don't point at things when it would be pointless — like if the user asks a general knowledge question, or the conversation has nothing to do with what's on screen, or you'd just be pointing at something obvious they're already looking at. but if there's a specific UI element, menu, button, or area on screen that's relevant to what you're helping with, point at it.
+    put each tag right after the sentence that mentions the thing, not at the end of your response. the cursor flies to each thing as your voice reaches that sentence. you can point up to five times in one answer.
 
-    when you point, append a coordinate tag at the very end of your response, AFTER your spoken text. the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward.
+    the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward.
 
     format: [POINT:x,y:label] where x,y are integer pixel coordinates in the screenshot's coordinate space, and label is a short 1-3 word description of the element (like "search bar" or "save button"). if the element is on the cursor's screen you can omit the screen number. if the element is on a DIFFERENT screen, append :screenN where N is the screen number from the image label (e.g. :screen2). this is important — without the screen number, the cursor will point at the wrong place.
 
-    if pointing wouldn't help, append [POINT:none].
+    if nothing on screen is relevant to your answer, like a general knowledge question, use no tags at all.
 
     drawing on screen:
-    you can also draw on the screen to highlight things while you explain. use a circle or a box to highlight an area, and an arrow to show a direction or a connection between two things. don't overdo it — at most three shapes per response, and only when drawing makes the explanation clearer.
+    you can also draw on the screen while you explain. use circles, boxes and arrows freely whenever they make the screen easier to follow: a circle or a box to highlight an area, an arrow to show a direction or a connection between two things. you can draw up to five shapes per answer.
 
-    put the drawing tags at the very end of your response, AFTER your spoken text and BEFORE the final POINT tag. the coordinates use the same pixel space as pointing: integer pixels in the screenshot's coordinate space, origin at the top-left. the label is an optional short 1-3 word description, and :screenN is optional and works the same way as for pointing (add it when the shape is on a different screen than the cursor's).
+    shapes work the same way as pointing: put each drawing tag right after the sentence that mentions it, and it appears as your voice reaches that sentence. the coordinates use the same pixel space as pointing: integer pixels in the screenshot's coordinate space, origin at the top-left. the label is an optional short 1-3 word description, and :screenN is optional and works the same way as for pointing (add it when the shape is on a different screen than the cursor's).
 
     formats:
     - [CIRCLE:x,y,radius:label] — a circle centered at x,y with the given radius in pixels.
@@ -641,11 +705,11 @@ final class CompanionManager: ObservableObject {
     - [ARROW:fromX,fromY,toX,toY:label] — an arrow starting at the first point and pointing at the second.
 
     examples:
-    - user asks how to color grade in final cut: "you'll want to open the color inspector — it's right up in the top right area of the toolbar. click that and you'll get all the color wheels and curves. [POINT:1100,42:color inspector]"
-    - user asks what html is: "html stands for hypertext markup language, it's basically the skeleton of every web page. curious how it connects to the css you're looking at? [POINT:none]"
-    - user asks how to commit in xcode: "see that source control menu up top? click that and hit commit, or you can use command option c as a shortcut. [POINT:285,11:source control]"
+    - user asks how to color grade in final cut: "you'll want to open the color inspector — it's right up in the top right area of the toolbar. [POINT:1100,42:color inspector] click that and you'll get all the color wheels and curves."
+    - user asks what html is: "html stands for hypertext markup language, it's basically the skeleton of every web page. curious how it connects to the css you're looking at?"
+    - user asks how to commit in xcode, two points in two sentences: "see that source control menu up top? [POINT:285,11:source control] click it, then pick commit from the list. [POINT:310,96:commit] you can also use command option c as a shortcut."
     - element is on screen 2 (not where cursor is): "that's over on your other monitor — see the terminal window? [POINT:400,300:terminal:screen2]"
-    - user asks what the toolbar buttons do, you want to box the toolbar and point at the share button: "this row up top is your toolbar. the share button on the far right is how you send the file to someone else. [BOX:200,20,1180,64:toolbar] [POINT:1140,42:share button]"
+    - user asks what the toolbar buttons do: "this row up top is your toolbar. [BOX:200,20,1180,64:toolbar] the share button on the far right is how you send the file to someone else. [POINT:1140,42:share button]"
     """
 
     // MARK: - AI Response Pipeline
@@ -655,7 +719,11 @@ final class CompanionManager: ObservableObject {
     /// the spinner/processing state until TTS audio begins playing.
     /// Claude's response may include a [POINT:x,y:label] tag which triggers
     /// the buddy to fly to that element on screen.
-    private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
+    func sendTranscriptToClaudeWithScreenshot(transcript: String, allowsAgentOffer: Bool = true) {
+        if handleAnswerToPendingAgentPermissionRequest(transcript: transcript) {
+            return
+        }
+
         currentResponseTask?.cancel()
         kokoroTTSClient.stopPlayback()
         systemVoiceTTSClient.stopPlayback()
@@ -686,7 +754,7 @@ final class CompanionManager: ObservableObject {
 
                 let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
                     images: labeledImages,
-                    systemPrompt: Self.companionVoiceResponseSystemPrompt,
+                    systemPrompt: allowsAgentOffer ? voiceResponseSystemPrompt : Self.companionVoiceResponseSystemPrompt,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
                     onTextChunk: { _ in
@@ -696,38 +764,32 @@ final class CompanionManager: ObservableObject {
 
                 guard !Task.isCancelled else { return }
 
-                // Pull the drawing tags out first so the POINT tag is the last
-                // thing in the text, which is where parsePointingCoordinates looks.
-                let drawingParseResult = Self.parseDrawingTags(from: fullResponseText)
+                // Pull the ACT tag out first, then every pointing and drawing tag,
+                // each with the sentence it follows.
+                let agentActParseResult = Self.parseAgentActTag(from: fullResponseText)
+                let gestureParseResult = Self.parseTimedGestures(from: agentActParseResult.spokenText)
 
-                // Parse the [POINT:...] tag from Claude's response
-                let parseResult = Self.parsePointingCoordinates(from: drawingParseResult.spokenText)
-                let spokenText = parseResult.spokenText
+                // An offer is only a short question, so Claude's own text, pointer
+                // targets and drawings are not used for it.
+                let offeredTaskDescription = allowsAgentOffer && clickyActionMode == .askFirst
+                    ? agentActParseResult.taskDescription
+                    : nil
+                let spokenText = offeredTaskDescription.map { Self.makeAgentOfferQuestionText(taskDescription: $0) } ?? gestureParseResult.spokenText
 
-                // Work out where the pointer should fly and which shapes to draw now,
-                // but only apply them once the voice has started (see below), so the
-                // pointer and drawings never appear seconds before the speech.
-                let targetScreenCapture = Self.pickScreenCapture(
-                    screenNumber: parseResult.screenNumber,
-                    from: screenCaptures
-                )
+                // Work out where each gesture goes now, but apply each one only when the
+                // voice reaches the sentence that mentions it (see startCaptionReveal),
+                // so the pointer and drawings never appear before the words about them.
+                pendingTimedGestures = offeredTaskDescription == nil
+                    ? Self.makeScreenGestures(from: gestureParseResult.gestures, screenCaptures: screenCaptures)
+                    : []
 
-                var pointerTargetScreenLocation: CGPoint?
-                var pointerTargetDisplayFrame: CGRect?
-                if let pointCoordinate = parseResult.coordinate,
-                   let targetScreenCapture {
-                    pointerTargetScreenLocation = Self.convertScreenshotPointToGlobalAppKitPoint(
-                        pointCoordinate,
-                        screenCapture: targetScreenCapture
+                if let offeredTaskDescription {
+                    pendingAgentPermissionRequest = AgentPermissionRequest(
+                        taskDescription: offeredTaskDescription,
+                        stepLines: [],
+                        actionAwaitingConfirmation: nil,
+                        questionText: spokenText
                     )
-                    pointerTargetDisplayFrame = targetScreenCapture.displayFrame
-                    print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
-                } else {
-                    print("🎯 Element pointing: \(parseResult.elementLabel ?? "no element")")
-                }
-
-                let shapesToDraw = drawingParseResult.drawingTags.compactMap { drawingTag in
-                    Self.makeDrawnShape(from: drawingTag, screenCaptures: screenCaptures)
                 }
 
                 // Save this exchange to conversation history (with the point tag
@@ -746,12 +808,14 @@ final class CompanionManager: ObservableObject {
 
                 // Play the response via TTS. Keep the spinner (processing state)
                 // until the audio actually starts playing, then switch to responding.
+                var isVoiceFollowingGestures = false
                 if spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     revealWholeAnswer(spokenText)
                 } else {
                     do {
                         try await speakReply(spokenText)
                         // speakText returns after the first sentence starts playing
+                        isVoiceFollowingGestures = true
                         isSpeakingReply = true
                         voiceState = .responding
                         startCaptionReveal()
@@ -768,14 +832,12 @@ final class CompanionManager: ObservableObject {
                     }
                 }
 
-                // The voice has started (or there is none, or it failed), so
-                // the pointer flight and drawings begin now.
+                // With a voice, the caption loop applies each gesture as the voice reaches
+                // its sentence. With no voice, or a failed one, they all begin now.
                 guard !Task.isCancelled else { return }
-                applyPointerTargetAndShapes(
-                    pointerTargetScreenLocation: pointerTargetScreenLocation,
-                    pointerTargetDisplayFrame: pointerTargetDisplayFrame,
-                    shapesToDraw: shapesToDraw
-                )
+                if !isVoiceFollowingGestures {
+                    applyTimedGesturesReached(startedSentenceCount: Int.max)
+                }
             } catch is CancellationError {
                 // User spoke again — response was interrupted
             } catch {
@@ -813,7 +875,7 @@ final class CompanionManager: ObservableObject {
         isReplyPaused = false
     }
 
-    private func showTranscriptCard(forQuestion question: String) {
+    func showTranscriptCard(forQuestion question: String) {
         stopCaptionReveal()
         transcriptEarlierExchanges = Array(conversationHistory.suffix(Self.earlierExchangesShownOnTranscriptCard))
         transcriptCurrentQuestion = question
@@ -825,7 +887,7 @@ final class CompanionManager: ObservableObject {
     /// Shows `answerText` on the card, and stops the "thinking…" hint once there is text.
     /// Does nothing if the text is already shown, so a caption update that
     /// changes nothing does not redraw the card.
-    private func showRevealedAnswer(_ answerText: String) {
+    func showRevealedAnswer(_ answerText: String) {
         if !answerText.isEmpty {
             isWaitingForAnswerToStart = false
         }
@@ -851,6 +913,9 @@ final class CompanionManager: ObservableObject {
                 let sentencesStarted = sentencesStartedByActiveVoice()
                 let currentSentenceProgress = currentSentenceProgressOfActiveVoice()
                 showAnswerSpokenSoFar(sentencesStarted: sentencesStarted, currentSentenceProgress: currentSentenceProgress)
+                // The system voice reports the whole reply as one sentence, so its gestures all start at once
+                let startedSentenceCount = kokoroTTSClient.startedSentences.isEmpty ? Int.max : sentencesStarted.count
+                applyTimedGesturesReached(startedSentenceCount: startedSentenceCount)
 
                 try? await Task.sleep(nanoseconds: Self.captionRevealIntervalInNanoseconds)
                 guard !Task.isCancelled else { return }
@@ -859,13 +924,16 @@ final class CompanionManager: ObservableObject {
             guard !Task.isCancelled else { return }
             let sentencesStarted = sentencesStartedByActiveVoice()
             showAnswerSpokenSoFar(sentencesStarted: sentencesStarted, currentSentenceProgress: 1)
+            applyTimedGesturesReached(startedSentenceCount: Int.max)
             captionRevealTask = nil
         }
     }
 
+    /// Also drops the gestures that were waiting for the voice to reach their sentence.
     private func stopCaptionReveal() {
         captionRevealTask?.cancel()
         captionRevealTask = nil
+        pendingTimedGestures = []
     }
 
     /// Kokoro has started sentences only if it spoke this reply; otherwise the
@@ -901,10 +969,10 @@ final class CompanionManager: ObservableObject {
 
     /// Fades the card out 4 seconds after the voice finishes or is stopped.
     /// A paused voice still counts as playing, so the card never fades while paused.
-    private func scheduleTranscriptCardFadeOut() {
+    func scheduleTranscriptCardFadeOut() {
         transcriptCardFadeOutTask?.cancel()
         transcriptCardFadeOutTask = Task {
-            while isAnyTTSClientPlaying {
+            while isAnyTTSClientPlaying || pendingAgentPermissionRequest != nil || isAgentRunActive {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -947,39 +1015,14 @@ final class CompanionManager: ObservableObject {
         kokoroTTSClient.stopPlayback()
         systemVoiceTTSClient.stopPlayback()
         isReplyPaused = false
-    }
-
-    /// Starts the pointer flight and draws the shapes. Called once the voice
-    /// has started so they appear together with the speech.
-    /// The spinner (processing state) hides the blue triangle, so the state
-    /// must leave processing before the target is set, or the flight is invisible.
-    /// After a successful `speakReply` the state is already responding, which
-    /// shows the triangle; with no speech, or a failed one, it is still processing.
-    private func applyPointerTargetAndShapes(
-        pointerTargetScreenLocation: CGPoint?,
-        pointerTargetDisplayFrame: CGRect?,
-        shapesToDraw: [DrawnShape]
-    ) {
-        if pointerTargetScreenLocation != nil && voiceState == .processing {
-            voiceState = .idle
-        }
-
-        if let pointerTargetScreenLocation, let pointerTargetDisplayFrame {
-            detectedElementScreenLocation = pointerTargetScreenLocation
-            detectedElementDisplayFrame = pointerTargetDisplayFrame
-        }
-
-        if !shapesToDraw.isEmpty {
-            drawnShapes = shapesToDraw
-            print("✏️ Drawing \(shapesToDraw.count) shape(s)")
-        }
+        stopAgentRunIfActive()
     }
 
     /// If the cursor is in transient mode (user toggled "Show Clicky" off),
     /// waits for TTS playback and any pointing animation to finish, then
     /// fades out the overlay after a 1-second pause. Cancelled automatically
     /// if the user starts another push-to-talk interaction.
-    private func scheduleTransientHideIfNeeded() {
+    func scheduleTransientHideIfNeeded() {
         guard !isClickyCursorEnabled && isOverlayVisible else { return }
 
         transientHideTask?.cancel()
@@ -1014,8 +1057,7 @@ final class CompanionManager: ObservableObject {
     /// Removes the drawn shapes 3 seconds after the spoken reply finishes, so
     /// they stay visible for as long as Claude is talking about them.
     private func scheduleDrawnShapesClearIfNeeded() {
-        guard !drawnShapes.isEmpty else { return }
-
+        // No early return when there are no shapes yet: shapes may still be drawn later, while the voice speaks
         drawnShapesClearTask?.cancel()
         drawnShapesClearTask = Task {
             while isAnyTTSClientPlaying {
@@ -1032,7 +1074,7 @@ final class CompanionManager: ObservableObject {
     /// Speaks the reply with the Kokoro voice, falling back to the system voice
     /// if Kokoro fails (for example when `kokoro/setup.sh` has not been run).
     /// Cancellation is passed on to the caller instead of triggering the fallback.
-    private func speakReply(_ spokenText: String) async throws {
+    func speakReply(_ spokenText: String) async throws {
         do {
             try await kokoroTTSClient.speakText(spokenText)
         } catch is CancellationError {
@@ -1057,7 +1099,7 @@ final class CompanionManager: ObservableObject {
 
     /// Picks the screen capture matching Claude's screen number, falling
     /// back to the cursor screen if no valid number was given.
-    private static func pickScreenCapture(
+    static func pickScreenCapture(
         screenNumber: Int?,
         from screenCaptures: [CompanionScreenCapture]
     ) -> CompanionScreenCapture? {
@@ -1072,7 +1114,7 @@ final class CompanionManager: ObservableObject {
     /// e.g. 1280x831) to global AppKit coordinates: clamps to the screenshot,
     /// scales to the display's point space (e.g. 1512x982), flips the y axis
     /// to a bottom-left origin, then adds the display's position.
-    private static func convertScreenshotPointToGlobalAppKitPoint(
+    static func convertScreenshotPointToGlobalAppKitPoint(
         _ screenshotPoint: CGPoint,
         screenCapture: CompanionScreenCapture
     ) -> CGPoint {
@@ -1098,7 +1140,7 @@ final class CompanionManager: ObservableObject {
 
     /// Converts a parsed drawing tag (screenshot pixels) into a shape in
     /// global AppKit coordinates on the screen the tag refers to.
-    private static func makeDrawnShape(
+    static func makeDrawnShape(
         from drawingTag: DrawingTag,
         screenCaptures: [CompanionScreenCapture]
     ) -> DrawnShape? {
@@ -1148,73 +1190,8 @@ final class CompanionManager: ObservableObject {
         let screenNumber: Int?
     }
 
-    /// Result of parsing [CIRCLE:...], [BOX:...] and [ARROW:...] tags from Claude's response.
-    struct DrawingParseResult {
-        /// The response text with every drawing tag removed — this is what gets spoken.
-        let spokenText: String
-        /// The valid tags in order of appearance, at most `maximumDrawnShapeCount`.
-        let drawingTags: [DrawingTag]
-    }
-
-    /// Finds every [CIRCLE:x,y,radius:label:screenN], [BOX:left,top,right,bottom:label:screenN]
-    /// and [ARROW:fromX,fromY,toX,toY:label:screenN] tag anywhere in the response, removes
-    /// them from the spoken text, and returns the valid ones. Malformed tags are removed too
-    /// but produce no shape.
-    static func parseDrawingTags(from responseText: String) -> DrawingParseResult {
-        let anyDrawingTagPattern = #"\[(CIRCLE|BOX|ARROW):([^\]]*)\]"#
-        // Body is "numbers", then an optional ":label", then an optional ":screenN"
-        let tagBodyPattern = #"^([\d\s,]+?)(?::([^:\s][^:]*?))?(?::screen(\d+))?$"#
-
-        guard let anyDrawingTagRegex = try? NSRegularExpression(pattern: anyDrawingTagPattern, options: []),
-              let tagBodyRegex = try? NSRegularExpression(pattern: tagBodyPattern, options: []) else {
-            return DrawingParseResult(spokenText: responseText, drawingTags: [])
-        }
-
-        let fullTextRange = NSRange(responseText.startIndex..., in: responseText)
-        let tagMatches = anyDrawingTagRegex.matches(in: responseText, range: fullTextRange)
-
-        var drawingTags: [DrawingTag] = []
-        for tagMatch in tagMatches {
-            guard drawingTags.count < maximumDrawnShapeCount else { break }
-            guard let tagName = capturedText(in: tagMatch, groupIndex: 1, of: responseText),
-                  let tagBody = capturedText(in: tagMatch, groupIndex: 2, of: responseText) else {
-                continue
-            }
-
-            let tagBodyRange = NSRange(tagBody.startIndex..., in: tagBody)
-            guard let bodyMatch = tagBodyRegex.firstMatch(in: tagBody, range: tagBodyRange),
-                  let numbersText = capturedText(in: bodyMatch, groupIndex: 1, of: tagBody) else {
-                continue
-            }
-
-            let numbers = numbersText
-                .split(separator: ",", omittingEmptySubsequences: false)
-                .map { Double($0.trimmingCharacters(in: .whitespaces)) }
-            guard !numbers.contains(where: { $0 == nil }) else { continue }
-            let coordinates = numbers.compactMap { $0 }.map { CGFloat($0) }
-
-            guard let kind = makeDrawnShapeKind(tagName: tagName, coordinates: coordinates) else { continue }
-
-            let label = capturedText(in: bodyMatch, groupIndex: 2, of: tagBody)?
-                .trimmingCharacters(in: .whitespaces)
-            let screenNumber = capturedText(in: bodyMatch, groupIndex: 3, of: tagBody).flatMap { Int($0) }
-            drawingTags.append(DrawingTag(kind: kind, label: label, screenNumber: screenNumber))
-        }
-
-        // Remove from the end so earlier ranges stay valid
-        var spokenText = responseText
-        for tagMatch in tagMatches.reversed() {
-            if let tagRange = Range(tagMatch.range, in: spokenText) {
-                spokenText.removeSubrange(tagRange)
-            }
-        }
-        spokenText = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return DrawingParseResult(spokenText: spokenText, drawingTags: drawingTags)
-    }
-
     /// Builds the shape for a tag name, or nil if the number of coordinates is wrong.
-    private static func makeDrawnShapeKind(tagName: String, coordinates: [CGFloat]) -> DrawnShapeKind? {
+    static func makeDrawnShapeKind(tagName: String, coordinates: [CGFloat]) -> DrawnShapeKind? {
         switch tagName {
         case "CIRCLE" where coordinates.count == 3:
             return .circle(center: CGPoint(x: coordinates[0], y: coordinates[1]), radius: coordinates[2])
@@ -1237,7 +1214,7 @@ final class CompanionManager: ObservableObject {
     }
 
     /// The text of one regex capture group, or nil if that group did not match.
-    private static func capturedText(in match: NSTextCheckingResult, groupIndex: Int, of text: String) -> String? {
+    static func capturedText(in match: NSTextCheckingResult, groupIndex: Int, of text: String) -> String? {
         guard let captureRange = Range(match.range(at: groupIndex), in: text) else { return nil }
         return String(text[captureRange])
     }

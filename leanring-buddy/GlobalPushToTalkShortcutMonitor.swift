@@ -14,6 +14,13 @@ import Foundation
 
 final class GlobalPushToTalkShortcutMonitor: ObservableObject {
     let shortcutTransitionPublisher = PassthroughSubject<BuddyPushToTalkShortcut.ShortcutTransition, Never>()
+    /// Sends when the user clicks, scrolls or presses a key
+    /// while `isReportingUserInput` is true. Events posted by Clicky itself
+    /// (marked with `ScreenActionPerformer.clickyEventMarker`) never send.
+    let userInputPublisher = PassthroughSubject<Void, Never>()
+    /// Turned on only while Clicky is controlling the mouse and keyboard, so
+    /// the tap does no extra work the rest of the time. Set and read on the main thread.
+    var isReportingUserInput = false
 
     private var globalEventTap: CFMachPort?
     private var globalEventTapRunLoopSource: CFRunLoopSource?
@@ -34,7 +41,10 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
         // refreshAllPermissions → start() every few seconds.
         guard globalEventTap == nil else { return }
 
-        let monitoredEventTypes: [CGEventType] = [.flagsChanged, .keyDown, .keyUp]
+        let monitoredEventTypes: [CGEventType] = [
+            .flagsChanged, .keyDown, .keyUp,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel
+        ]
         let eventMask = monitoredEventTypes.reduce(CGEventMask(0)) { currentMask, eventType in
             currentMask | (CGEventMask(1) << eventType.rawValue)
         }
@@ -108,6 +118,10 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
+        if isReportingUserInput {
+            sendUserInputIfNotPostedByClicky(eventType: eventType, event: event)
+        }
+
         let eventKeyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let shortcutTransition = BuddyPushToTalkShortcut.shortcutTransition(
             for: eventType,
@@ -128,5 +142,17 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
         }
 
         return Unmanaged.passUnretained(event)
+    }
+
+    private func sendUserInputIfNotPostedByClicky(eventType: CGEventType, event: CGEvent) {
+        let userInputEventTypes: [CGEventType] = [
+            .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown
+        ]
+        guard userInputEventTypes.contains(eventType) else { return }
+
+        let eventMarker = event.getIntegerValueField(.eventSourceUserData)
+        guard eventMarker != ScreenActionPerformer.clickyEventMarker else { return }
+
+        userInputPublisher.send()
     }
 }

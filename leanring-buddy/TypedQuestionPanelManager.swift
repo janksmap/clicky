@@ -70,7 +70,11 @@ final class TypedQuestionPanelManager {
         // Forces SwiftUI to build the text field now so it exists when focus is requested below.
         hostingView.layoutSubtreeIfNeeded()
 
-        typedQuestionPanel.setFrame(frameNearMouseCursor(), display: true)
+        let panelSize = CGSize(width: panelWidth, height: panelHeight)
+        typedQuestionPanel.setFrame(
+            frameNearMouseCursor(panelSize: panelSize, gapFromMouseCursor: gapFromMouseCursor),
+            display: true
+        )
 
         // A non-activating key panel receives typing without activating the app,
         // so the user's app stays in front. The text field must be made first
@@ -100,26 +104,6 @@ final class TypedQuestionPanelManager {
         typedQuestionPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         typedQuestionPanel.isMovableByWindowBackground = false
         return typedQuestionPanel
-    }
-
-    /// Places the panel just below and to the right of the mouse cursor,
-    /// shifted as needed so it stays fully on the screen the mouse is on.
-    private func frameNearMouseCursor() -> NSRect {
-        let mouseLocation = NSEvent.mouseLocation
-        let screenContainingMouse = NSScreen.screens.first { screen in
-            screen.frame.contains(mouseLocation)
-        } ?? NSScreen.main
-        let visibleScreenFrame = screenContainingMouse?.visibleFrame ?? .zero
-
-        var panelOriginX = mouseLocation.x + gapFromMouseCursor
-        var panelOriginY = mouseLocation.y - gapFromMouseCursor - panelHeight
-
-        panelOriginX = min(panelOriginX, visibleScreenFrame.maxX - panelWidth)
-        panelOriginX = max(panelOriginX, visibleScreenFrame.minX)
-        panelOriginY = min(panelOriginY, visibleScreenFrame.maxY - panelHeight)
-        panelOriginY = max(panelOriginY, visibleScreenFrame.minY)
-
-        return NSRect(x: panelOriginX, y: panelOriginY, width: panelWidth, height: panelHeight)
     }
 
     private func hidePanel() {
@@ -161,6 +145,27 @@ final class TypedQuestionPanelManager {
             self.clickOutsideMonitor = nil
         }
     }
+}
+
+/// Places a panel just below and to the right of the mouse cursor,
+/// shifted as needed so it stays fully on the screen the mouse is on.
+@MainActor
+func frameNearMouseCursor(panelSize: CGSize, gapFromMouseCursor: CGFloat) -> NSRect {
+    let mouseLocation = NSEvent.mouseLocation
+    let screenContainingMouse = NSScreen.screens.first { screen in
+        screen.frame.contains(mouseLocation)
+    } ?? NSScreen.main
+    let visibleScreenFrame = screenContainingMouse?.visibleFrame ?? .zero
+
+    var panelOriginX = mouseLocation.x + gapFromMouseCursor
+    var panelOriginY = mouseLocation.y - gapFromMouseCursor - panelSize.height
+
+    panelOriginX = min(panelOriginX, visibleScreenFrame.maxX - panelSize.width)
+    panelOriginX = max(panelOriginX, visibleScreenFrame.minX)
+    panelOriginY = min(panelOriginY, visibleScreenFrame.maxY - panelSize.height)
+    panelOriginY = max(panelOriginY, visibleScreenFrame.minY)
+
+    return NSRect(x: panelOriginX, y: panelOriginY, width: panelSize.width, height: panelSize.height)
 }
 
 private struct TypedQuestionView: View {

@@ -253,6 +253,7 @@ final class CompanionTranscriptCardManager {
 
         transcriptCardPanel.alphaValue = 0
         transcriptCardPanel.orderFrontRegardless()
+        companionManager.setEscapeKeyCaptured(true)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = fadeInDurationInSeconds
             transcriptCardPanel.animator().alphaValue = 1
@@ -272,6 +273,7 @@ final class CompanionTranscriptCardManager {
             Task { @MainActor in
                 guard let self, self.fadeGeneration == fadeGenerationAtStart else { return }
                 self.cardPanel?.orderOut(nil)
+                self.companionManager.setEscapeKeyCaptured(false)
             }
         })
     }
@@ -279,6 +281,7 @@ final class CompanionTranscriptCardManager {
     func hideImmediately() {
         fadeGeneration += 1
         cardPanel?.orderOut(nil)
+        companionManager.setEscapeKeyCaptured(false)
     }
 
     // MARK: - Private
@@ -420,7 +423,9 @@ private struct CompanionTranscriptCardView: View {
                 }
                 .dsIconButtonStyle(size: 22)
                 .accessibilityLabel(companionManager.isReplyPaused ? "Resume voice" : "Pause voice")
+            }
 
+            if companionManager.isSpeakingReply || companionManager.isAgentRunActive {
                 Button(action: {
                     companionManager.stopSpeakingReply()
                 }) {
