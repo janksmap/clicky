@@ -5,7 +5,7 @@
 
 ## Overview
 
-macOS menu bar companion app. Lives entirely in the macOS status bar (no dock icon, no main window). Clicking the menu bar icon opens a custom floating panel with companion voice controls. Uses push-to-talk (ctrl+option) to capture voice input, transcribes it via AssemblyAI streaming, and sends the transcript + a screenshot of the user's screen to Claude. Claude responds with text (streamed via SSE) and voice (ElevenLabs TTS). A blue cursor overlay can fly to and point at UI elements Claude references on any connected monitor.
+macOS menu bar companion app. Lives entirely in the macOS status bar (no dock icon, no main window). Clicking the menu bar icon opens a custom floating panel with companion voice controls. Uses push-to-talk (ctrl+option) to capture voice input, transcribes it on-device with Apple Speech, or opens a small text box near the mouse (ctrl+shift+space) to type a question instead, and sends the transcript or typed question + a screenshot of the user's screen to Claude. Claude responds with text (streamed from the Claude Code CLI) and voice (the Mac's system voice via `say`). A blue cursor overlay can fly to and point at UI elements Claude references on any connected monitor.
 
 All API keys live on a Cloudflare Worker proxy — nothing sensitive ships in the app.
 
@@ -14,27 +14,23 @@ All API keys live on a Cloudflare Worker proxy — nothing sensitive ships in th
 - **App Type**: Menu bar-only (`LSUIElement=true`), no dock icon or main window
 - **Framework**: SwiftUI (macOS native) with AppKit bridging for menu bar panel and cursor overlay
 - **Pattern**: MVVM with `@StateObject` / `@Published` state management
-- **AI Chat**: Claude (Sonnet 4.6 default, Opus 4.6 optional) via Cloudflare Worker proxy with SSE streaming
-- **Speech-to-Text**: AssemblyAI real-time streaming (`u3-rt-pro` model) via websocket, with OpenAI and Apple Speech as fallbacks
-- **Text-to-Speech**: ElevenLabs (`eleven_flash_v2_5` model) via Cloudflare Worker proxy
+- **AI Chat**: Claude (Sonnet 5.5 default, Opus 5.5 optional) via the Claude Code CLI in headless mode (`claude -p`, stream-json), using the user's Claude subscription
+- **Speech-to-Text**: Apple Speech (on-device, free) by default; AssemblyAI real-time streaming (`u3-rt-pro` model) via websocket and OpenAI are available by changing `VoiceTranscriptionProvider` in Info.plist
+- **Text-to-Speech**: Local Kokoro voice (`af_heart`) by default. A long-running Python helper (`kokoro_speech_helper.py`, started with the venv Python from `kokoro/setup.sh`) keeps the model loaded and renders the reply one sentence at a time (split with `NLTokenizer`) to temporary `.wav` files, which `AVAudioPlayer` plays back to back while the next sentence renders. If Kokoro is not set up or fails, the reply is spoken with the macOS system voice instead: `/usr/bin/say -o` renders to a temporary `.aiff` file, which `AVAudioPlayer` plays (live `say` cuts off the end of the audio)
 - **Screen Capture**: ScreenCaptureKit (macOS 14.2+), multi-monitor support
-- **Voice Input**: Push-to-talk via `AVAudioEngine` + pluggable transcription-provider layer. System-wide keyboard shortcut via listen-only CGEvent tap.
-- **Element Pointing**: Claude embeds `[POINT:x,y:label:screenN]` tags in responses. The overlay parses these, maps coordinates to the correct monitor, and animates the blue cursor along a bezier arc to the target.
+- **Voice Input**: Push-to-talk via `AVAudioEngine` + pluggable transcription-provider layer. System-wide keyboard shortcut via listen-only CGEvent tap. Typed questions use a separate Carbon hotkey (ctrl+shift+space) that opens a floating text box near the mouse.
+- **Element Pointing**: Claude embeds `[POINT:x,y:label:screenN]` tags in responses. The overlay parses these, maps coordinates to the correct monitor, and animates the blue cursor along a bezier arc to the target. Claude can also embed `[CIRCLE:x,y,radius:label:screenN]`, `[BOX:left,top,right,bottom:label:screenN]` and `[ARROW:fromX,fromY,toX,toY:label:screenN]` drawing tags (max 5, before the POINT tag). The overlay draws them in the same blue, and they are cleared 3 seconds after the spoken reply finishes or when a new interaction starts.
 - **Concurrency**: `@MainActor` isolation, async/await throughout
-- **Analytics**: PostHog via `ClickyAnalytics.swift`
 
 ### API Proxy (Cloudflare Worker)
 
-The app never calls external APIs directly. All requests go through a Cloudflare Worker (`worker/src/index.ts`) that holds the real API keys as secrets.
+The app never calls external APIs directly, except Claude, which runs through the locally installed Claude Code CLI. All other requests go through a Cloudflare Worker (`worker/src/index.ts`) that holds the real API keys as secrets.
 
 | Route | Upstream | Purpose |
 |-------|----------|---------|
-| `POST /chat` | `api.anthropic.com/v1/messages` | Claude vision + streaming chat |
-| `POST /tts` | `api.elevenlabs.io/v1/text-to-speech/{voiceId}` | ElevenLabs TTS audio |
 | `POST /transcribe-token` | `streaming.assemblyai.com/v3/token` | Fetches a short-lived (480s) AssemblyAI websocket token |
 
-Worker secrets: `ANTHROPIC_API_KEY`, `ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`
-Worker vars: `ELEVENLABS_VOICE_ID`
+Worker secrets used by the app: `ASSEMBLYAI_API_KEY`
 
 ### Key Architecture Decisions
 
@@ -42,22 +38,26 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 
 **Cursor Overlay**: A full-screen transparent `NSPanel` hosts the blue cursor companion. It's non-activating, joins all Spaces, and never steals focus. The cursor position, response text, waveform, and pointing animations all render in this overlay via SwiftUI through `NSHostingView`.
 
+**Transcript Card**: A separate non-activating `NSPanel` (one level above the cursor overlay) shows the recent conversation, with pause and stop buttons for the voice. It cannot live in the click-through cursor overlay because its buttons need clicks. It appears when a question is submitted, reveals the answer word by word in step with the voice, and fades out 4 seconds after the voice finishes or is stopped (never while paused). It docks in a corner of the screen the question was asked on and glides to another corner when the pointer target or a drawn shape would be covered. The corner choice is the pure function `chooseTranscriptCardCorner`. The card's height is measured from a hidden, non-scrolling copy of the transcript lines (an `NSHostingController` that is never in a window and gets a fresh root view before each measurement), clamped between a minimum (controls row plus one line) and a maximum, and set before the panel is shown. Measuring from inside the `ScrollView` with a `GeometryReader` preference does not work: it reported 0 once and never again, which left the card as only the controls row. **Word-by-word captions**: while a reply is spoken, `CompanionManager` updates the revealed answer about every 50 ms from the active voice client's `startedSentences` (all earlier sentences in full) and `currentSentenceProgress` (the player's `currentTime / duration`, so pausing freezes the captions); the pure function `revealedPrefix(ofSentence:playbackProgress:)` returns the part of the current sentence to show, weighted by character count and ending on a word boundary. The full answer is shown at once only when no voice speaks it. A stop or a new question cancels the updates and leaves the caption where it was.
+
 **Global Push-To-Talk Shortcut**: Background push-to-talk uses a listen-only `CGEvent` tap instead of an AppKit global monitor so modifier-based shortcuts like `ctrl + option` are detected more reliably while the app is running in the background.
 
 **Shared URLSession for AssemblyAI**: A single long-lived `URLSession` is shared across all AssemblyAI streaming sessions (owned by the provider, not the session). Creating and invalidating a URLSession per session corrupts the OS connection pool and causes "Socket is not connected" errors after a few rapid reconnections.
 
 **Transient Cursor Mode**: When "Show Clicky" is off, pressing the hotkey fades in the cursor overlay for the duration of the interaction (recording → response → TTS → optional pointing), then fades it out automatically after 1 second of inactivity.
 
+**No `FileHandle.bytes` for pipes**: Foundation runs every `AsyncBytes` read in the process on one serial queue, so one idle pipe (like the Kokoro helper's stderr) blocks it and starves every other reader. Use `makeLineStream(from:)` instead.
+
 ## Key Files
 
 | File | Lines | Purpose |
 |------|-------|---------|
 | `leanring_buddyApp.swift` | ~89 | Menu bar app entry point. Uses `@NSApplicationDelegateAdaptor` with `CompanionAppDelegate` which creates `MenuBarPanelManager` and starts `CompanionManager`. No main window — the app lives entirely in the status bar. |
-| `CompanionManager.swift` | ~1026 | Central state machine. Owns dictation, shortcut monitoring, screen capture, Claude API, ElevenLabs TTS, and overlay management. Tracks voice state (idle/listening/processing/responding), conversation history, model selection, and cursor visibility. Coordinates the full push-to-talk → screenshot → Claude → TTS → pointing pipeline. |
+| `CompanionManager.swift` | ~1490 | Central state machine. Owns dictation, shortcut monitoring, screen capture, Claude API, Kokoro and system voice TTS, and overlay management. Tracks voice state (idle/listening/processing/responding), conversation history, the transcript card state (earlier exchanges, current question, revealed answer, speaking and paused flags) and the 50 ms caption-reveal task that follows the voice, model selection, and cursor visibility. `setReplyPaused` and `stopSpeakingReply` act on whichever voice is speaking. Coordinates the full push-to-talk → screenshot → Claude → TTS → pointing pipeline: the pointer flight and drawn shapes start only after the voice has started playing. |
 | `MenuBarPanelManager.swift` | ~243 | NSStatusItem + custom NSPanel lifecycle. Creates the menu bar icon, manages the floating companion panel (show/hide/position), installs click-outside-to-dismiss monitor. |
 | `CompanionPanelView.swift` | ~761 | SwiftUI panel content for the menu bar dropdown. Shows companion status, push-to-talk instructions, model picker (Sonnet/Opus), permissions UI, DM feedback button, and quit button. Dark aesthetic using `DS` design system. |
-| `OverlayWindow.swift` | ~881 | Full-screen transparent overlay hosting the blue cursor, response text, waveform, and spinner. Handles cursor animation, element pointing with bezier arcs, multi-monitor coordinate mapping, and fade-out transitions. |
-| `CompanionResponseOverlay.swift` | ~217 | SwiftUI view for the response text bubble and waveform displayed next to the cursor in the overlay. |
+| `OverlayWindow.swift` | ~1000 | Full-screen transparent overlay hosting the blue cursor, response text, waveform, and spinner. Handles cursor animation, element pointing with bezier arcs, drawn circles/boxes/arrows, multi-monitor coordinate mapping, and fade-out transitions. |
+| `CompanionTranscriptCard.swift` | ~540 | The floating transcript card: `CompanionTranscriptCardManager` (panel, fade in/out, glide between corners, height measured from a hidden non-scrolling copy of the text), the pure corner-placement functions (`chooseTranscriptCardCorner`, `transcriptCardFrame`, `transcriptCardObstacleRects`), the pure caption function `revealedPrefix(ofSentence:playbackProgress:)`, and the SwiftUI card with the pause/play and stop buttons. |
 | `CompanionScreenCaptureUtility.swift` | ~132 | Multi-monitor screenshot capture using ScreenCaptureKit. Returns labeled image data for each connected display. |
 | `BuddyDictationManager.swift` | ~866 | Push-to-talk voice pipeline. Handles microphone capture via `AVAudioEngine`, provider-aware permission checks, keyboard/button dictation sessions, transcript finalization, shortcut parsing, contextual keyterms, and live audio-level reporting for waveform feedback. |
 | `BuddyTranscriptionProvider.swift` | ~100 | Protocol surface and provider factory for voice transcription backends. Resolves provider based on `VoiceTranscriptionProvider` in Info.plist — AssemblyAI, OpenAI, or Apple Speech. |
@@ -66,15 +66,20 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 | `AppleSpeechTranscriptionProvider.swift` | ~147 | Local fallback transcription provider backed by Apple's Speech framework. |
 | `BuddyAudioConversionSupport.swift` | ~108 | Audio conversion helpers. Converts live mic buffers to PCM16 mono audio and builds WAV payloads for upload-based providers. |
 | `GlobalPushToTalkShortcutMonitor.swift` | ~132 | System-wide push-to-talk monitor. Owns the listen-only `CGEvent` tap and publishes press/release transitions. |
-| `ClaudeAPI.swift` | ~291 | Claude vision API client with streaming (SSE) and non-streaming modes. TLS warmup optimization, image MIME detection, conversation history support. |
+| `GlobalTypedQuestionHotKey.swift` | ~75 | System-wide ctrl+shift+space hotkey registered with Carbon `RegisterEventHotKey`, which consumes the keystroke (the listen-only tap cannot) and needs no extra permission. Publishes a Combine event on each press. |
+| `TypedQuestionPanelManager.swift` | ~190 | Floating text box shown near the mouse cursor for typed questions. Remembers and restores the previously frontmost app, hides before submitting so the panel is not in the screenshot, and dismisses on Esc, hotkey again, or outside click. |
+| `DrawnShape.swift` | ~45 | Shape types for Claude's drawing tags: `DrawnShapeKind` (circle, box, arrow) and `DrawnShape` (kind, label, the display frame of the screen it belongs to, and its bounding rect). |
+| `ClaudeAPI.swift` | ~290 | Claude vision client that runs the Claude Code CLI as a subprocess (stream-json in and out). Streams text chunks, supports cancellation, finds the `claude` executable, image MIME detection, conversation history folded into the user message. |
 | `OpenAIAPI.swift` | ~142 | OpenAI GPT vision API client. |
-| `ElevenLabsTTSClient.swift` | ~81 | ElevenLabs TTS client. Sends text to the Worker proxy, plays back audio via `AVAudioPlayer`. Exposes `isPlaying` for transient cursor scheduling. |
+| `KokoroTTSClient.swift` | ~550 | Kokoro TTS client. Starts `kokoro_speech_helper.py` once (lazily, or ahead of time via `prepare()`), splits the reply into sentences (`splitTextIntoSentences`), sends one JSON request line per sentence (never overlapping), waits for the matching reply line (discarding late replies of cancelled requests), and plays each returned WAV via `AVAudioPlayer` as soon as it is ready, rendering the next sentence while the current one plays. `speakText` returns once the first sentence is playing; the rest plays in a client-owned task, and `isPlaying` stays true until the last sentence ends. `startedSentences` lists the sentences that have started playing (kept after a stop, cleared by the next `speakText`) and `currentSentenceProgress` (0 to 1) is read from the playing sentence's `AVAudioPlayer`, for the word-by-word captions. `pausePlayback()` pauses the playing sentence (the rest waits because that sentence never finishes; `isPlaying` stays true) and `resumePlayback()` continues it. Same surface as `SystemVoiceTTSClient` plus `shutDown()`. Throws if Kokoro isn't set up or fails before anything plays so `CompanionManager` can fall back to the system voice; a later sentence that fails is logged and ends the reply. |
+| `PipeLineReader.swift` | ~70 | `makeLineStream(from:)` turns a child process `Pipe` into an `AsyncStream<String>` of lines using `readabilityHandler`, plus the pure line-splitting helpers it uses. |
+| `kokoro_speech_helper.py` | ~110 | Python helper bundled into the app's Resources. Loads Kokoro once, prints `{"ready": true}`, then answers JSON request lines (`text`, `output_path`) by writing a 16-bit mono WAV and printing `{"ok": true}` or `{"ok": false, "error": ...}`. `--self-check` generates one phrase and exits. |
+| `SystemVoiceTTSClient.swift` | ~145 | System voice TTS client. Renders text to a temporary `.aiff` file with `say -o` (no `-v`, so the macOS system voice is used), plays it via `AVAudioPlayer`, and deletes the file when the next utterance starts or playback stops. Exposes `isPlaying` (true while paused too) for transient cursor scheduling, plus `pausePlayback()`/`resumePlayback()`, and the same caption surface as Kokoro (`startedSentences` holds the whole text as one entry; `currentSentenceProgress` comes from its player). |
 | `ElementLocationDetector.swift` | ~335 | Detects UI element locations in screenshots for cursor pointing. |
 | `DesignSystem.swift` | ~880 | Design system tokens — colors, corner radii, shared styles. All UI references `DS.Colors`, `DS.CornerRadius`, etc. |
-| `ClickyAnalytics.swift` | ~121 | PostHog analytics integration for usage tracking. |
 | `WindowPositionManager.swift` | ~262 | Window placement logic, Screen Recording permission flow, and accessibility permission helpers. |
 | `AppBundleConfiguration.swift` | ~28 | Runtime configuration reader for keys stored in the app bundle Info.plist. |
-| `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Three routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). |
+| `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). The app now only uses `/transcribe-token`. |
 
 ## Build & Run
 
@@ -82,13 +87,17 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 # Open in Xcode
 open leanring-buddy.xcodeproj
 
-# Select the leanring-buddy scheme, set signing team, Cmd+R to build and run
+# Select the leanring-buddy scheme and press Cmd+R to build and run.
+# Builds are signed with the local "Clicky Local Signing" certificate (login keychain),
+# so macOS keeps the app's permissions across rebuilds.
 
 # Known non-blocking warnings: Swift 6 concurrency warnings,
 # deprecated onChange warning in OverlayWindow.swift. Do NOT attempt to fix these.
 ```
 
-**Do NOT run `xcodebuild` from the terminal** — it invalidates TCC (Transparency, Consent, and Control) permissions and the app will need to re-request screen recording, accessibility, etc.
+**Kokoro voice**: run `kokoro/setup.sh` once to install the Kokoro model and Python environment under `~/Library/Application Support/Clicky/kokoro`. Without it the app still works and speaks with the system voice.
+
+Running `xcodebuild` from the terminal is fine. The project is signed with the same local "Clicky Local Signing" certificate every time, so TCC (Transparency, Consent, and Control) permissions persist. They were only invalidated before because builds were signed ad hoc, which changes the app's identity on every build.
 
 ## Cloudflare Worker
 
@@ -143,7 +152,6 @@ IMPORTANT: Follow these naming rules strictly. Clarity is the top priority.
 - Do not add docstrings, comments, or type annotations to code you did not change
 - Do not try to fix the known non-blocking warnings (Swift 6 concurrency, deprecated onChange)
 - Do not rename the project directory or scheme (the "leanring" typo is intentional/legacy)
-- Do not run `xcodebuild` from the terminal — it invalidates TCC permissions
 
 ## Git Workflow
 

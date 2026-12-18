@@ -294,6 +294,18 @@ struct BlueCursorView: View {
                     }
             }
 
+            // Shapes Claude asked to draw on this screen. Each one draws itself on
+            // when it appears and fades out when it is removed. Hit testing is off
+            // so clicks pass straight through to the apps underneath.
+            ZStack {
+                ForEach(drawnShapesOnThisScreen) { drawnShape in
+                    DrawnShapeView(kind: convertDrawnShapeKindToSwiftUICoordinates(drawnShape.kind))
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.4), value: drawnShapesOnThisScreen)
+            .allowsHitTesting(false)
+
             // Blue triangle cursor — shown when idle or while TTS is playing (responding).
             // All three states (triangle, waveform, spinner) stay in the view tree
             // permanently and cross-fade via opacity so SwiftUI doesn't remove/re-insert
@@ -448,6 +460,39 @@ struct BlueCursorView: View {
         let x = screenPoint.x - screenFrame.origin.x
         let y = (screenFrame.origin.y + screenFrame.height) - screenPoint.y
         return CGPoint(x: x, y: y)
+    }
+
+    /// The drawn shapes whose display is this overlay's screen.
+    private var drawnShapesOnThisScreen: [DrawnShape] {
+        companionManager.drawnShapes.filter { drawnShape in
+            let displayFrame = drawnShape.displayFrame
+            return screenFrame.contains(CGPoint(x: displayFrame.midX, y: displayFrame.midY))
+                || displayFrame == screenFrame
+        }
+    }
+
+    /// Converts a shape from global AppKit coordinates to this overlay's SwiftUI coordinates.
+    private func convertDrawnShapeKindToSwiftUICoordinates(_ kind: DrawnShapeKind) -> DrawnShapeKind {
+        switch kind {
+        case .circle(let center, let radius):
+            return .circle(center: convertScreenPointToSwiftUICoordinates(center), radius: radius)
+        case .box(let rect):
+            // The y axis flips, so the AppKit rect's top edge (max y) becomes the SwiftUI top edge
+            let topLeftCorner = convertScreenPointToSwiftUICoordinates(CGPoint(x: rect.minX, y: rect.maxY))
+            let bottomRightCorner = convertScreenPointToSwiftUICoordinates(CGPoint(x: rect.maxX, y: rect.minY))
+            let swiftUIRect = CGRect(
+                x: topLeftCorner.x,
+                y: topLeftCorner.y,
+                width: bottomRightCorner.x - topLeftCorner.x,
+                height: bottomRightCorner.y - topLeftCorner.y
+            )
+            return .box(rect: swiftUIRect)
+        case .arrow(let start, let end):
+            return .arrow(
+                start: convertScreenPointToSwiftUICoordinates(start),
+                end: convertScreenPointToSwiftUICoordinates(end)
+            )
+        }
     }
 
     // MARK: - Element Navigation
@@ -699,6 +744,83 @@ struct BlueCursorView: View {
             self.welcomeText.append(self.fullWelcomeMessage[index])
             currentIndex += 1
         }
+    }
+}
+
+// MARK: - Drawn Shape
+
+/// One circle, box or arrow in overlay-local SwiftUI coordinates. Draws itself
+/// on over half a second when it appears, using the same blue and glow as the cursor.
+private struct DrawnShapeView: View {
+    let kind: DrawnShapeKind
+
+    @State private var drawProgress: CGFloat = 0
+
+    private let strokeStyle = StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round)
+    private let arrowheadLength: CGFloat = 16
+    private let arrowheadHalfAngleRadians: CGFloat = 0.5
+
+    var body: some View {
+        ZStack {
+            outlinePath
+                .trim(from: 0, to: drawProgress)
+                .stroke(DS.Colors.overlayCursorBlue, style: strokeStyle)
+
+            if case .arrow(let start, let end) = kind {
+                arrowheadPath(from: start, to: end)
+                    .fill(DS.Colors.overlayCursorBlue)
+                    .opacity(drawProgress)
+            }
+        }
+        .shadow(color: DS.Colors.overlayCursorBlue.opacity(0.6), radius: 6, x: 0, y: 0)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.5)) {
+                drawProgress = 1
+            }
+        }
+    }
+
+    /// The line that gets trimmed while the shape draws on. For arrows this is the shaft.
+    private var outlinePath: Path {
+        switch kind {
+        case .circle(let center, let radius):
+            let circleRect = CGRect(
+                x: center.x - radius,
+                y: center.y - radius,
+                width: radius * 2,
+                height: radius * 2
+            )
+            return Path(ellipseIn: circleRect)
+        case .box(let rect):
+            return Path(roundedRect: rect, cornerRadius: 6, style: .continuous)
+        case .arrow(let start, let end):
+            var shaftPath = Path()
+            shaftPath.move(to: start)
+            shaftPath.addLine(to: end)
+            return shaftPath
+        }
+    }
+
+    private func arrowheadPath(from start: CGPoint, to end: CGPoint) -> Path {
+        let directionRadians = atan2(end.y - start.y, end.x - start.x)
+        let leftBackRadians = directionRadians + .pi - arrowheadHalfAngleRadians
+        let rightBackRadians = directionRadians + .pi + arrowheadHalfAngleRadians
+
+        let leftBackCorner = CGPoint(
+            x: end.x + arrowheadLength * cos(leftBackRadians),
+            y: end.y + arrowheadLength * sin(leftBackRadians)
+        )
+        let rightBackCorner = CGPoint(
+            x: end.x + arrowheadLength * cos(rightBackRadians),
+            y: end.y + arrowheadLength * sin(rightBackRadians)
+        )
+
+        var arrowheadPath = Path()
+        arrowheadPath.move(to: end)
+        arrowheadPath.addLine(to: leftBackCorner)
+        arrowheadPath.addLine(to: rightBackCorner)
+        arrowheadPath.closeSubpath()
+        return arrowheadPath
     }
 }
 
