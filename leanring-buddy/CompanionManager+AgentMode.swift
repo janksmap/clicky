@@ -10,6 +10,7 @@
 //
 
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import Foundation
 
@@ -40,6 +41,8 @@ enum AgentStepAction: Equatable {
     case type(String)
     case key(String)
     case scroll(AgentScreenTarget, scrollsUp: Bool)
+    /// `fromTarget` carries the label; `toTarget` is on the same screen.
+    case drag(fromTarget: AgentScreenTarget, toTarget: AgentScreenTarget)
     case done(String)
     case stuck(String)
 }
@@ -115,6 +118,7 @@ extension CompanionManager {
     - [TYPE:text] — type the text into the focused field. click the field first if needed.
     - [KEY:combo] — press a key or combo, such as cmd+l, return, tab, escape, down, cmd+shift+t.
     - [SCROLL:x,y:up|down:screenN] — scroll up or down with the pointer at x,y.
+    - [DRAG:fromX,fromY,toX,toY:label:screenN] — press at the first point, drag to the second and let go, such as moving a file, a window or a slider. the label is a short 1-3 word description of what you drag.
     - [DONE:short summary for the user] — the task is finished.
     - [STUCK:short reason] — you can't continue.
 
@@ -131,6 +135,7 @@ extension CompanionManager {
 private let maximumAgentStepCount = 20
 private let agentPointerFlightWaitInNanoseconds: UInt64 = 1_500_000_000
 private let agentScreenSettleWaitInNanoseconds: UInt64 = 1_000_000_000
+private let escapeKeyReleaseWaitInNanoseconds: UInt64 = 150_000_000
 
 // MARK: - Offer and Answer
 
@@ -287,7 +292,7 @@ extension CompanionManager {
         var remainingText = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
         var action: AgentStepAction?
 
-        let actionTagPattern = #"\[(CLICK|DOUBLECLICK|TYPE|KEY|SCROLL|DONE|STUCK):(.*)\]\s*$"#
+        let actionTagPattern = #"\[(CLICK|DOUBLECLICK|TYPE|KEY|SCROLL|DRAG|DONE|STUCK):(.*)\]\s*$"#
         if let actionTagRegex = try? NSRegularExpression(pattern: actionTagPattern, options: [.dotMatchesLineSeparators]),
            let actionMatch = actionTagRegex.firstMatch(in: remainingText, range: NSRange(remainingText.startIndex..., in: remainingText)),
            let tagName = capturedText(in: actionMatch, groupIndex: 1, of: remainingText),
@@ -325,6 +330,8 @@ extension CompanionManager {
             return trimmedTagBody.isEmpty ? nil : .key(trimmedTagBody)
         case "SCROLL":
             return parseAgentScrollBody(trimmedTagBody)
+        case "DRAG":
+            return parseAgentDragBody(trimmedTagBody)
         case "DONE":
             return .done(trimmedTagBody)
         case "STUCK":
@@ -374,6 +381,32 @@ extension CompanionManager {
         return .scroll(scrollTarget, scrollsUp: directionText == "up")
     }
 
+    /// Parses "fromX,fromY,toX,toY", with an optional ":label" and ":screenN" after it.
+    private static func parseAgentDragBody(_ tagBody: String) -> AgentStepAction? {
+        // The label may not be just "screenN", so "...:screen2" reads as a screen number
+        let dragPattern = #"^(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?::((?!screen\d+\s*$)[^:\s][^:]*?))?(?::screen(\d+))?$"#
+
+        guard let dragRegex = try? NSRegularExpression(pattern: dragPattern, options: []),
+              let dragMatch = dragRegex.firstMatch(in: tagBody, range: NSRange(tagBody.startIndex..., in: tagBody)),
+              let fromXText = capturedText(in: dragMatch, groupIndex: 1, of: tagBody),
+              let fromYText = capturedText(in: dragMatch, groupIndex: 2, of: tagBody),
+              let toXText = capturedText(in: dragMatch, groupIndex: 3, of: tagBody),
+              let toYText = capturedText(in: dragMatch, groupIndex: 4, of: tagBody),
+              let fromX = Double(fromXText),
+              let fromY = Double(fromYText),
+              let toX = Double(toXText),
+              let toY = Double(toYText) else {
+            return nil
+        }
+
+        let label = capturedText(in: dragMatch, groupIndex: 5, of: tagBody)?
+            .trimmingCharacters(in: .whitespaces)
+        let screenNumber = capturedText(in: dragMatch, groupIndex: 6, of: tagBody).flatMap { Int($0) }
+        let fromTarget = AgentScreenTarget(screenshotPoint: CGPoint(x: fromX, y: fromY), label: label, screenNumber: screenNumber)
+        let toTarget = AgentScreenTarget(screenshotPoint: CGPoint(x: toX, y: toY), label: nil, screenNumber: screenNumber)
+        return .drag(fromTarget: fromTarget, toTarget: toTarget)
+    }
+
     /// True when the text contains one of the words in `AgentModeLookupTables.riskyWords`.
     static func containsRiskyWord(_ text: String) -> Bool {
         let wordsInText = text.lowercased().components(separatedBy: CharacterSet.letters.inverted)
@@ -389,6 +422,8 @@ extension CompanionManager {
         switch action {
         case .click(let target), .doubleClick(let target):
             return containsRiskyWord(target.label ?? "")
+        case .drag(let fromTarget, _):
+            return containsRiskyWord(fromTarget.label ?? "")
         default:
             return false
         }
@@ -593,16 +628,52 @@ extension CompanionManager {
             try Task.checkCancellation()
             ScreenActionPerformer.scroll(atAppKitPoint: scrollPoint, scrollsUp: scrollsUp)
             return true
+        case .drag(let fromTarget, let toTarget):
+            guard let dragStartPoint = try await flyPointerToAgentTarget(fromTarget, screenCaptures: screenCaptures),
+                  let dragScreenCapture = Self.pickScreenCapture(screenNumber: toTarget.screenNumber, from: screenCaptures) else {
+                return false
+            }
+            let dragDestinationPoint = Self.convertScreenshotPointToGlobalAppKitPoint(
+                toTarget.screenshotPoint,
+                screenCapture: dragScreenCapture
+            )
+            try Task.checkCancellation()
+            await ScreenActionPerformer.drag(fromAppKitPoint: dragStartPoint, toAppKitPoint: dragDestinationPoint)
+            return true
         case .type(let text):
             try Task.checkCancellation()
             ScreenActionPerformer.type(text: text)
             return true
         case .key(let keyCombo):
             try Task.checkCancellation()
-            return ScreenActionPerformer.pressKeyCombo(keyCombo)
+            return await pressAgentKeyCombo(keyCombo)
         case .done, .stuck:
             return false
         }
+    }
+
+    /// While the transcript card is on screen, Esc is a Carbon hotkey that
+    /// consumes every Esc, including the one posted here, and runs Clicky's own
+    /// Esc handler. So Esc is released for the duration of an Escape key press.
+    private func pressAgentKeyCombo(_ keyCombo: String) async -> Bool {
+        let parsedKeyCombo = ScreenActionPerformer.parseKeyCombo(keyCombo)
+        let pressesEscape = parsedKeyCombo?.keyCode == CGKeyCode(kVK_Escape)
+        guard pressesEscape else {
+            return ScreenActionPerformer.pressKeyCombo(keyCombo)
+        }
+
+        setEscapeKeyCaptured(false)
+        let didPressKeyCombo = ScreenActionPerformer.pressKeyCombo(keyCombo)
+
+        // The posted event reaches the window server asynchronously, so
+        // registering again at once could still catch it.
+        try? await Task.sleep(nanoseconds: escapeKeyReleaseWaitInNanoseconds)
+
+        // The card may have hidden meanwhile, and Esc must not stay captured without it
+        if isTranscriptCardOnScreen {
+            setEscapeKeyCaptured(true)
+        }
+        return didPressKeyCombo
     }
 
     /// Flies the blue pointer to the target, waits for it to land (and for the

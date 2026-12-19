@@ -18,7 +18,9 @@ enum ScreenActionPerformer {
 
     private static let mouseButtonHoldNanoseconds: UInt64 = 50_000_000
     private static let scrollLineCount: Int32 = 5
-    private static let maximumUTF16UnitsPerTypedEvent = 20
+    private static let dragStepCount = 20
+    private static let dragStepDelayNanoseconds: UInt64 = 15_000_000
+    private static let dragSettleDelayNanoseconds: UInt64 = 100_000_000
 
     private static let eventSource = CGEventSource(stateID: .hidSystemState)
 
@@ -47,7 +49,60 @@ enum ScreenActionPerformer {
             wheel2: 0,
             wheel3: 0
         )
+        // A new scroll event takes the cursor's old position, because the
+        // mouse-moved event above has not reached the window server yet.
+        scrollEvent?.location = quartzPoint(fromAppKitPoint: appKitPoint)
         post(scrollEvent)
+    }
+
+    /// Presses at the start point, drags in a straight line and lets go at the
+    /// destination.
+    static func drag(fromAppKitPoint startAppKitPoint: CGPoint, toAppKitPoint destinationAppKitPoint: CGPoint) async {
+        moveMouse(toAppKitPoint: startAppKitPoint)
+        let startQuartzPoint = quartzPoint(fromAppKitPoint: startAppKitPoint)
+        let destinationQuartzPoint = quartzPoint(fromAppKitPoint: destinationAppKitPoint)
+
+        let mouseDownEvent = CGEvent(
+            mouseEventSource: eventSource,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: startQuartzPoint,
+            mouseButton: .left
+        )
+        mouseDownEvent?.setIntegerValueField(.mouseEventClickState, value: 1)
+        post(mouseDownEvent)
+
+        try? await Task.sleep(nanoseconds: dragSettleDelayNanoseconds)
+
+        // Many apps only start a drag after they see the mouse move while the button is down
+        for stepNumber in 1...dragStepCount {
+            let progress = CGFloat(stepNumber) / CGFloat(dragStepCount)
+            let intermediateQuartzPoint = CGPoint(
+                x: startQuartzPoint.x + (destinationQuartzPoint.x - startQuartzPoint.x) * progress,
+                y: startQuartzPoint.y + (destinationQuartzPoint.y - startQuartzPoint.y) * progress
+            )
+            let mouseDraggedEvent = CGEvent(
+                mouseEventSource: eventSource,
+                mouseType: .leftMouseDragged,
+                mouseCursorPosition: intermediateQuartzPoint,
+                mouseButton: .left
+            )
+            mouseDraggedEvent?.setIntegerValueField(.mouseEventClickState, value: 1)
+            post(mouseDraggedEvent)
+
+            try? await Task.sleep(nanoseconds: dragStepDelayNanoseconds)
+        }
+
+        // Gives drop targets time to react before the button is released
+        try? await Task.sleep(nanoseconds: dragSettleDelayNanoseconds)
+
+        let mouseUpEvent = CGEvent(
+            mouseEventSource: eventSource,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: destinationQuartzPoint,
+            mouseButton: .left
+        )
+        mouseUpEvent?.setIntegerValueField(.mouseEventClickState, value: 1)
+        post(mouseUpEvent)
     }
 
     /// Converts a point in global AppKit coordinates (origin at the bottom left
@@ -99,38 +154,15 @@ enum ScreenActionPerformer {
 
     // MARK: - Keyboard
 
-    /// Types the text into whatever field has keyboard focus.
+    /// Types the text into whatever field has keyboard focus, one key down and
+    /// one key up per character, because some apps (Chrome, Electron) only read
+    /// the first character of an event.
     static func type(text: String) {
-        let textChunks = splitIntoChunks(text: text, maximumUTF16Units: maximumUTF16UnitsPerTypedEvent)
-        for textChunk in textChunks {
-            let utf16Units = Array(textChunk.utf16)
+        for character in text {
+            let utf16Units = Array(String(character).utf16)
             postUnicodeKeyEvent(utf16Units: utf16Units, isKeyDown: true)
             postUnicodeKeyEvent(utf16Units: utf16Units, isKeyDown: false)
         }
-    }
-
-    /// Splits the text into pieces of at most `maximumUTF16Units` UTF-16 units
-    /// without cutting a character in half.
-    nonisolated static func splitIntoChunks(text: String, maximumUTF16Units: Int) -> [String] {
-        var chunks: [String] = []
-        var currentChunk = ""
-        var currentChunkUTF16Count = 0
-
-        for character in text {
-            let characterUTF16Count = String(character).utf16.count
-            if currentChunkUTF16Count + characterUTF16Count > maximumUTF16Units {
-                chunks.append(currentChunk)
-                currentChunk = ""
-                currentChunkUTF16Count = 0
-            }
-            currentChunk.append(character)
-            currentChunkUTF16Count += characterUTF16Count
-        }
-
-        if !currentChunk.isEmpty {
-            chunks.append(currentChunk)
-        }
-        return chunks
     }
 
     private static func postUnicodeKeyEvent(utf16Units: [UniChar], isKeyDown: Bool) {

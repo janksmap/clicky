@@ -369,6 +369,14 @@ struct leanring_buddyTests {
             ("opening the address bar. [KEY:cmd+l]", .key("cmd+l")),
             ("scrolling down. [SCROLL:300,400:down]", .scroll(AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: nil), scrollsUp: false)),
             ("scrolling up. [SCROLL:300,400:up:screen2]", .scroll(AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: 2), scrollsUp: true)),
+            ("moving the file. [DRAG:10,20,300,400:report file:screen2]", .drag(
+                fromTarget: AgentScreenTarget(screenshotPoint: CGPoint(x: 10, y: 20), label: "report file", screenNumber: 2),
+                toTarget: AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: 2)
+            )),
+            ("dragging. [DRAG:10,20,300,400]", .drag(
+                fromTarget: AgentScreenTarget(screenshotPoint: CGPoint(x: 10, y: 20), label: nil, screenNumber: nil),
+                toTarget: AgentScreenTarget(screenshotPoint: CGPoint(x: 300, y: 400), label: nil, screenNumber: nil)
+            )),
             ("all set. [DONE:the file is saved]", .done("the file is saved")),
             ("can't go on. [STUCK:the page needs a password]", .stuck("the page needs a password"))
         ]
@@ -407,6 +415,9 @@ struct leanring_buddyTests {
 
         let malformedTagResult = CompanionManager.parseAgentReply(from: "clicking. [CLICK:somewhere]")
         #expect(malformedTagResult.action == nil)
+
+        let malformedDragResult = CompanionManager.parseAgentReply(from: "dragging. [DRAG:10,20:report file]")
+        #expect(malformedDragResult.action == nil)
     }
 
     @Test func agentOfferQuestionTrimsTrailingPunctuationAndLowercasesTheFirstLetter() async throws {
@@ -466,12 +477,6 @@ struct leanring_buddyTests {
         )
 
         #expect(quartzPoint == CGPoint(x: 300, y: 100))
-    }
-
-    @Test func typedTextIsSplitWithoutCuttingCharactersInHalf() async throws {
-        let chunks = ScreenActionPerformer.splitIntoChunks(text: "aaaa😀bbbb", maximumUTF16Units: 5)
-
-        #expect(chunks == ["aaaa", "😀bbb", "b"])
     }
 
 }
