@@ -93,7 +93,15 @@ final class AgentPermissionPanelManager {
     }
 
     private func hidePanel() {
-        panel?.orderOut(nil)
+        guard let panel, panel.isVisible else { return }
+        panel.orderOut(nil)
+
+        // The panel took keyboard focus without activating Clicky, and hiding it
+        // doesn't return focus to the user's app, so Clicky's typed keys would go nowhere.
+        let frontmostApplication = NSWorkspace.shared.frontmostApplication
+        if let frontmostApplication, frontmostApplication != NSRunningApplication.current {
+            frontmostApplication.activate()
+        }
     }
 }
 

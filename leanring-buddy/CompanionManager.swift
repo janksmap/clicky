@@ -620,6 +620,10 @@ final class CompanionManager: ObservableObject {
         globalTypedQuestionHotKey.setEscapeKeyCaptured(isCaptured)
     }
 
+    var isTranscriptCardOnScreen: Bool {
+        return transcriptCardManager.isCardOnScreen
+    }
+
     /// With a question waiting, Esc means "Don't allow". Otherwise the first Esc
     /// stops the voice and any running task, and the next one closes the card.
     /// The card is on screen whenever a question is pending, so the captured Esc

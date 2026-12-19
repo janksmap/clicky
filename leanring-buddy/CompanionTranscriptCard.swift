@@ -239,6 +239,10 @@ final class CompanionTranscriptCardManager {
         screenVisibleFrame = screenContainingMouse?.visibleFrame ?? .zero
     }
 
+    var isCardOnScreen: Bool {
+        return cardPanel?.isVisible ?? false
+    }
+
     func showCard() {
         guard screenVisibleFrame != .zero else { return }
 
